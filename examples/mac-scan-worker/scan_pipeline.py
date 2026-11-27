@@ -57,7 +57,7 @@ SYSTEM = """你是专业的文档译者。用户会发来一页扫描文档的�
 其中 keep 列出按下面规则特意保持原样、不翻译的文字行（logo、印章、手写签名，以及按人名规则保持原样的人名），没有就给空数组。
 
 分组规则：
-- 同一句话/同一段落因换行被拆成的多行（上下相邻、对齐、属于同一段）合并为一组，ids 按阅读顺序列出。
+- 同一句话/同一段落因换行被拆成的多行（上下相邻、对齐、属于同一段、位于同一栏）合并为一组，ids 按阅读顺序列出。跨栏续接的段落也必须分开，分别翻译各栏的内容。
 - 单独成行的纯编号（如 2.6.1、(a)、(ii)、1.）不要翻译、不要放进任何组，它们保留在原图上。
 - 带文字的标题要翻译（如 “Section 14.1” 译为 “第14.1条”，“ARTICLE 14” 译为 “第14条”）。
 - 表格的不同行、不同单元格、不同卡片、不同项目符号条目一律分开，不要合并。
@@ -511,11 +511,34 @@ ORPHAN_PROMPT = """
 只输出 JSON：{"covered": [<id>, ...], "groups": [{"ids": [<id>, ...], "tr": "<译文>"}]}"""
 
 
+def _spans_columns(lines: list[dict], ids: list[int]) -> bool:
+    """A horizontal paragraph cannot bridge a gutter or include two cells on one row."""
+    boxes = sorted((lines[i]["bbox"] for i in ids if not _vertical(lines[i])), key=lambda b: b.x0)
+    if len(boxes) < 2:
+        return False
+    gutter = max(3, 0.6 * statistics.median(b.height for b in boxes))
+    right = boxes[0].x1
+    for n, box in enumerate(boxes[1:], 1):
+        if box.x0 - right >= gutter:
+            return True
+        # A wide heading or an OCR line spanning the page can bridge the x ranges.
+        # Still reject side-by-side lines on the same baseline within that group.
+        for other in boxes[:n]:
+            height = min(box.height, other.height)
+            if (box.x0 - other.x1 >= 0.35 * height
+                    and min(box.y1, other.y1) - max(box.y0, other.y0) >= 0.55 * height):
+                return True
+        right = max(right, box.x1)
+    return False
+
+
 def _nearest_group(lines: list[dict], groups: list[dict], i: int):
-    """Index of the group with a line closest to line i (for covering it)."""
+    """Index of the closest group that can cover line i within the same column."""
     a = lines[i]["bbox"]
     best, pick = None, None
     for n, g in enumerate(groups):
+        if _spans_columns(lines, [*g["ids"], i]):
+            continue
         for j in g["ids"]:
             b = lines[j]["bbox"]
             dist = max(a.y0 - b.y1, b.y0 - a.y1, 0) + max(a.x0 - b.x1, b.x0 - a.x1, 0)
@@ -606,13 +629,17 @@ def _jpeg(page: pymupdf.Page, dpi: int = 144) -> str:
 def translate_page(job: Job, client, upright_path: Path, ocr_path: Path, index: int, tess: Path | None = None,
                    feedback: list[str] | None = None) -> dict:
     cache = job.workdir / "cache" / f"{index + 1:04d}.json"
-    if cache.exists():
+    cached = None
+    if cache.exists() and not feedback:
         try:
-            return json.loads(cache.read_text())
+            cached = json.loads(cache.read_text())
         except ValueError:
             cache.unlink()  # damaged by a power cut: translate the page again
-    ocr = pymupdf.open(ocr_path)
-    lines = ocr_lines(ocr[index], _backup_page(tess, index))
+    with pymupdf.open(ocr_path) as ocr:
+        lines = ocr_lines(ocr[index], _backup_page(tess, index))
+    if cached is not None and not any(
+            _spans_columns(lines, [i for i in g["ids"] if 0 <= i < len(lines)]) for g in cached["groups"]):
+        return cached
     if not lines:
         result = {"groups": []}
     else:
@@ -629,13 +656,20 @@ def translate_page(job: Job, client, upright_path: Path, ocr_path: Path, index: 
         redo = ""
         if feedback:
             redo = "\n\n上一版译文质检发现以下问题，这次务必避免：\n" + "\n".join("- " + f for f in feedback)
-        result = _ask_model(job, client, page, image, items, index, redo)
-        groups = [g for g in result["groups"] if isinstance(g, dict)]
-        for g in groups:
-            for key in ("tr", "zh"):
-                if isinstance(g.get(key), str):
-                    g[key] = normalize_technical(g[key])
-            g["ids"] = [i for i in g.get("ids", []) if isinstance(i, int) and 0 <= i < len(lines)]
+        for attempt in range(2):
+            result = _ask_model(job, client, page, image, items, index, redo)
+            groups = [g for g in result["groups"] if isinstance(g, dict)]
+            for g in groups:
+                for key in ("tr", "zh"):
+                    if isinstance(g.get(key), str):
+                        g[key] = normalize_technical(g[key])
+                g["ids"] = [i for i in g.get("ids", []) if isinstance(i, int) and 0 <= i < len(lines)]
+            crossed = [g["ids"] for g in groups if _spans_columns(lines, g["ids"])]
+            if not crossed:
+                break
+            if attempt:
+                raise RuntimeError(f"page {index + 1}: translation still groups lines across columns")
+            redo += f"\n以下 id 组跨栏或横跨单元格：{crossed}。请按位置拆分，分别翻译，不能省略或重复。"
         taken = {i for g in groups for i in g["ids"]}
         # Lines the model deliberately left alone (logos etc.) are neither orphans nor leftovers.
         keep = sorted({i for i in result.get("keep") or [] if isinstance(i, int) and 0 <= i < len(lines)} - taken)
@@ -653,7 +687,7 @@ def translate_page(job: Job, client, upright_path: Path, ocr_path: Path, index: 
                         taken.add(i)
             for g in extra["groups"]:
                 ids = [i for i in g.get("ids", []) if isinstance(i, int) and i in orphans and i not in taken]
-                if ids and (g.get("tr") or g.get("zh")):
+                if ids and not _spans_columns(lines, ids) and (g.get("tr") or g.get("zh")):
                     taken.update(ids)
                     groups.append({"ids": ids, "tr": g.get("tr") or g.get("zh")})
         result = {"groups": groups, "keep": keep}
@@ -771,6 +805,30 @@ def _write_vertical(page: pymupdf.Page, rect, columns, text, colour, font: str) 
     return fs
 
 
+def _text_frame(rect, frame, obstacles):
+    """Spend only the free space around a source block on padding and reflow."""
+    for other in obstacles:
+        if not frame.intersects(other):
+            continue
+        x = min(rect.x1, other.x1) - max(rect.x0, other.x0)
+        y = min(rect.y1, other.y1) - max(rect.y0, other.y0)
+        if x <= 0 or (y > 0 and x < 0.25 * min(rect.width, other.width)):
+            if rect.x0 + rect.x1 < other.x0 + other.x1:
+                frame.x1 = min(frame.x1, (rect.x1 + other.x0) / 2)
+            else:
+                frame.x0 = max(frame.x0, (rect.x0 + other.x1) / 2)
+        elif y <= 0 or y < 0.25 * min(rect.height, other.height):
+            if rect.y0 + rect.y1 < other.y0 + other.y1:
+                frame.y1 = min(frame.y1, (rect.y1 + other.y0) / 2)
+            else:
+                frame.y0 = max(frame.y0, (rect.y0 + other.y1) / 2)
+        else:
+            # The source rectangles themselves collide substantially, so there is no
+            # safe rectangular placement for this translation over the source scan.
+            return pymupdf.Rect()
+    return frame
+
+
 def render_translation(doc: pymupdf.Document, index: int, lines, result, archive, font: str):
     """Return (one-page PDF with the translation, per-group layout info for checks)."""
     out = pymupdf.open()
@@ -790,6 +848,9 @@ def render_translation(doc: pymupdf.Document, index: int, lines, result, archive
         if not ids or not text:
             continue
         used.update(ids)
+        if _spans_columns(lines, ids):
+            info.append({"ids": ids, "fs": 0, "scale": 0})
+            continue
         if sum(_vertical(lines[i]) for i in ids) * 2 > len(ids):
             # Columns: covered whole, so cover_box's trimming of icons beside a label is skipped.
             boxes = [pymupdf.Rect(lines[i]["bbox"]) for i in ids]
@@ -824,14 +885,35 @@ def render_translation(doc: pymupdf.Document, index: int, lines, result, archive
             cap = 1.15 * statistics.median(body)
             jobs = [(r, lh, min(fs, cap) if lh < 1.5 * typical and not v else fs, t, b, v)
                     for r, lh, fs, t, b, v in jobs]
-    # lh is the text size across the writing direction: line height, or column width.
-    for rect, lh, _fs, _text, boxes, _v in jobs:  # cover first so later text is never painted over
+    frames = [None] * len(jobs)
+    for n, (rect, lh, fs, _text, _boxes, vertical) in enumerate(jobs):
+        if vertical:
+            continue
+        ids = set(info_ids[n])
+        obstacles = [job[0] for i, job in enumerate(jobs) if i != n]
+        obstacles.extend(line["bbox"] for i, line in enumerate(lines) if i not in ids)
+        obstacles.extend(frame for frame in frames[:n] if frame is not None and not frame.is_empty)
+        frame = pymupdf.Rect(rect.x0 - 0.12 * lh, rect.y0 - 0.2 * lh,
+                             rect.x1 + max(0.12 * lh, 0.1 * rect.width),
+                             max(rect.y1 + 0.3 * lh, rect.y0 - 0.2 * lh + 1.35 * fs)) & page.rect
+        frames[n] = _text_frame(rect, frame, obstacles)
+    # Cover first so later text is never painted over. The same bounds keep both
+    # the mask and the translation out of neighboring paragraphs and columns.
+    for (rect, lh, _fs, _text, boxes, _v), frame in zip(jobs, frames, strict=True):
+        if frame is not None and frame.is_empty:
+            continue
         bg, _ = _colours(pix, rect)
         for b in boxes:
             pad_x, pad_y = 0.12 * lh, 0.15 * lh  # tight, so table borders survive
-            page.draw_rect(pymupdf.Rect(b.x0 - pad_x, b.y0 - pad_y, b.x1 + pad_x, b.y1 + pad_y),
-                           color=None, fill=bg, overlay=True)
-    for n, (rect, lh, fs, text, boxes, vertical) in enumerate(jobs):
+            cover = pymupdf.Rect(b.x0 - pad_x, b.y0 - pad_y, b.x1 + pad_x, b.y1 + pad_y)
+            if frame is not None:
+                cover &= frame
+            if not cover.is_empty:
+                page.draw_rect(cover, color=None, fill=bg, overlay=True)
+    for n, ((rect, _lh, fs, text, boxes, vertical), frame) in enumerate(zip(jobs, frames, strict=True)):
+        if frame is not None and frame.is_empty:
+            info.append({"ids": info_ids[n], "fs": 0, "scale": 0})
+            continue
         _, fg = _colours(pix, rect)
         if vertical:
             size = _write_vertical(page, rect, boxes, text, fg, font)
@@ -843,10 +925,8 @@ def render_translation(doc: pymupdf.Document, index: int, lines, result, archive
                f"@font-face {{font-family: f; src: url({font}-Bold.ttf); font-weight: bold;}}"
                f"* {{font-family: f; font-size: {fs:.1f}px; line-height: 1.2; color: "
                f"#{colour}; font-weight: {bold}; margin: 0; padding: 0;}}")
-        box = pymupdf.Rect(rect.x0, rect.y0 - 0.2 * lh, rect.x1 + 0.1 * rect.width,
-                           max(rect.y1 + 0.3 * lh, rect.y0 - 0.2 * lh + 1.35 * fs))
         html = text.replace("&", "&amp;").replace("<", "&lt;").replace("\n", "<br>")
-        _, scale = page.insert_htmlbox(box, html, css=css, archive=archive, scale_low=0)
+        _, scale = page.insert_htmlbox(frame, html, css=css, archive=archive, scale_low=0)
         info.append({"ids": info_ids[n], "fs": round(fs * scale, 1), "scale": round(scale, 2)})
     out.subset_fonts()  # every insert_htmlbox embeds the whole CJK font
     return out, info
@@ -1080,7 +1160,10 @@ def rule_issues(lines: list[dict], result: dict, info: list[dict], lang_in: str 
     for item in info:
         if item["fs"] < 5.5 or item["scale"] < 0.7:
             text = " ".join(lines[i]["text"] for i in item["ids"] if 0 <= i < len(lines))
-            issues.append(f"译文过挤或字号过小（{item['fs']}pt）：{text[:40]}")
+            if item["scale"] == 0:
+                issues.append(f"{LEFTOVER}排版区域与邻近文字冲突：{text[:40]}")
+            else:
+                issues.append(f"译文过挤或字号过小（{item['fs']}pt）：{text[:40]}")
     return issues
 
 

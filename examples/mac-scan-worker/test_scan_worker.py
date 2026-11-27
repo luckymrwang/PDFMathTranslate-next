@@ -391,6 +391,29 @@ class ScanWorkerTest(unittest.TestCase):
         later = scan_pipeline.translate_page(self._job("o4", shared), client, pdf, pdf, 0)
         self.assertEqual(redo, later)
 
+    def test_cross_column_cache_and_model_answer_are_retranslated(self):
+        pdf = self.root / "columns.pdf"
+        with scan_pipeline.pymupdf.open() as doc:
+            page = doc.new_page(width=400, height=300)
+            page.insert_text((20, 40), "Left column text", fontsize=12)
+            page.insert_text((210, 40), "Right column text", fontsize=12)
+            doc.save(pdf)
+        job = self._job("columns")
+        crossed = {"groups": [{"ids": [0, 1], "tr": "合并的译文"}], "keep": []}
+        (job.workdir / "cache" / "0001.json").write_text(json.dumps(crossed))
+        separate = {"groups": [{"ids": [0], "tr": "左栏译文"}, {"ids": [1], "tr": "右栏译文"}], "keep": []}
+        client, calls = self._model([crossed, separate])
+        self.assertEqual(scan_pipeline.translate_page(job, client, pdf, pdf, 0), separate)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("[0, 1]", calls[1]["system"])
+
+    def test_orphan_uses_its_own_column_even_when_the_other_is_closer(self):
+        rect = scan_pipeline.pymupdf.Rect
+        lines = [{"bbox": rect(*box), "text": "Example line"} for box in
+                 [(20, 20, 180, 30), (190, 50, 350, 60), (20, 50, 180, 60)]]
+        self.assertEqual(scan_pipeline._nearest_group(lines, [{"ids": [1]}, {"ids": [0]}], 2), 1)
+        self.assertIsNone(scan_pipeline._nearest_group(lines, [{"ids": [1]}], 2))
+
     def test_logo_lines_kept_by_the_model_are_not_reasked_or_flagged(self):
         pdf = self._page_pdf(self.root / "logo.pdf", ["National University of Singapore", "This course is about statistics"])
         client, calls = self._model([{"groups": [{"ids": [1], "tr": "本课程讲统计"}], "keep": [0]}])
@@ -754,6 +777,28 @@ class ScanWorkerTest(unittest.TestCase):
         fs, placed = scan_pipeline.vertical_layout(column, [column], "……勇利？你怎么了？")
         self.assertGreaterEqual(fs, 0.8 * 0.95 * 11)
         self.assertGreater(len({round(x) for _, x, _ in placed}), 1)
+
+    def test_horizontal_render_clips_padding_at_columns_and_rows(self):
+        pdf = scan_pipeline.pymupdf
+        if not (scan_pipeline.FONT_DIR / "SourceHanSansCN-Regular.ttf").exists():
+            self.skipTest("Source Han fonts not installed")
+        with pdf.open() as doc:
+            doc.new_page(width=400, height=400)
+            lines = [{"bbox": pdf.Rect(*box), "text": "A full line of source text", "words": []} for box in
+                     [(20, 30, 180, 44), (187, 30, 350, 44), (20, 46, 180, 60)]]
+            translations = ["左栏文字" * 12, "右栏文字" * 10, "下一段文字" * 9]
+            result = {"groups": [{"ids": [n], "tr": text} for n, text in enumerate(translations)]}
+            archive = pdf.Archive(str(scan_pipeline.FONT_DIR))
+            rendered, info = scan_pipeline.render_translation(doc, 0, lines, result, archive, "SourceHanSansCN")
+            with rendered:
+                self.assertTrue(all(item["fs"] > 0 for item in info))
+                traces = rendered[0].get_texttrace()
+                for prefix, allowed in (("左", pdf.Rect(0, 0, 183.5, 45)),
+                                        ("右", pdf.Rect(183.5, 0, 400, 80)),
+                                        ("下", pdf.Rect(0, 45, 183.5, 80))):
+                    glyphs = [char for trace in traces for char in trace["chars"] if chr(char[0]) == prefix]
+                    self.assertTrue(glyphs)
+                    self.assertTrue(all(allowed.contains(pdf.Rect(char[3])) for char in glyphs), prefix)
 
     def test_vertical_groups_are_written_as_columns(self):
         if not (scan_pipeline.FONT_DIR / "SourceHanSansCN-Regular.ttf").exists():
