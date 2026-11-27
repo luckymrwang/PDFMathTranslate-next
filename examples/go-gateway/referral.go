@@ -166,6 +166,7 @@ func settleOrderTx(tx *databaseTx, order *PayOrder) error {
 			return err
 		}
 		order.CreditReturned = true
+		order.CreditReturnedAt = time.Now().Unix()
 	}
 	return nil
 }

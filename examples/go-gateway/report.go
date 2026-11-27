@@ -157,6 +157,8 @@ func (s *Server) dailyReport(now time.Time) (string, string) {
 	if pending > 0 {
 		title = fmt.Sprintf("每日巡检：%d 单待处理", pending)
 	}
+	head := notifyPrefix + title + "\n" + strings.Join(lines, "\n")
+	lines = append(lines, s.pointsSection(orders, yesterday, head)...)
 	return title, strings.Join(lines, "\n")
 }
 

@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -80,6 +81,9 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
+	if strings.TrimSpace(os.Getenv("POINTS_REPORT_BASE_URL")) != "" {
+		mux.HandleFunc(pointsReportPath, srv.handlePointsReport)
+	}
 	mux.HandleFunc("/health", srv.handleHealth)
 	mux.HandleFunc("/api/login", srv.handleLogin)
 	mux.Handle("/api/me", srv.authRequired(http.HandlerFunc(srv.handleMe)))

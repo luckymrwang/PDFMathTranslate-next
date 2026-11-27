@@ -184,10 +184,11 @@ type PayOrder struct {
 	TrialCredit int
 	// ReferredBy is the inviter of a trial's new user. CreditPages are referral pages
 	// spent on this order, given back once (CreditReturned) if it closes unpaid or is refunded.
-	ReferredBy     string
-	CreditPages    int
-	CreditPoints   int
-	CreditReturned bool
+	ReferredBy       string
+	CreditPages      int
+	CreditPoints     int
+	CreditReturned   bool
+	CreditReturnedAt int64 `json:",omitempty"`
 	// PaymentClosed records a platform-confirmed terminal unpaid order.
 	PaymentClosed bool
 	// Trial orders are free and never touch WeChat payment.
