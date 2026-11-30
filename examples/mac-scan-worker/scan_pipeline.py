@@ -17,6 +17,7 @@ import base64
 import collections
 import hashlib
 import json
+import logging
 import multiprocessing as mp
 import os
 import re
@@ -510,6 +511,10 @@ ORPHAN_PROMPT = """
 - 纯数字、手写签名、印章、logo（含与标志排在一起构成标识的机构名、院系名、品牌名）等不需要翻译的行，既不放进 covered 也不输出；拿不准时对照图片，属于标识的一律不输出。印刷的人名按上面的人名规则处理。
 只输出 JSON：{"covered": [<id>, ...], "groups": [{"ids": [<id>, ...], "tr": "<译文>"}]}"""
 
+# Added when a page's first answer kept grouping lines across columns or table cells.
+REGROUP_HINT = """
+这些行来自表格或多栏版面：每个单元格、每一栏单独成组，同一组的行必须在同一栏、同一单元格内，不能把并排的行放进一组。"""
+
 
 def _spans_columns(lines: list[dict], ids: list[int]) -> bool:
     """A horizontal paragraph cannot bridge a gutter or include two cells on one row."""
@@ -656,6 +661,7 @@ def translate_page(job: Job, client, upright_path: Path, ocr_path: Path, index: 
         redo = ""
         if feedback:
             redo = "\n\n上一版译文质检发现以下问题，这次务必避免：\n" + "\n".join("- " + f for f in feedback)
+        dropped = False
         for attempt in range(2):
             result = _ask_model(job, client, page, image, items, index, redo)
             groups = [g for g in result["groups"] if isinstance(g, dict)]
@@ -668,17 +674,26 @@ def translate_page(job: Job, client, upright_path: Path, ocr_path: Path, index: 
             if not crossed:
                 break
             if attempt:
-                raise RuntimeError(f"page {index + 1}: translation still groups lines across columns")
+                # Still crossing after the redo: do not fail the whole order over one page.
+                # Drop the crossing groups; their lines become orphans and are translated
+                # below one cell or column at a time.
+                logging.getLogger(__name__).warning(
+                    "page %d: translation still groups lines across columns; regrouping %d groups",
+                    index + 1, len(crossed))
+                groups = [g for g in groups if not _spans_columns(lines, g["ids"])]
+                dropped = True
+                break
             redo += f"\n以下 id 组跨栏或横跨单元格：{crossed}。请按位置拆分，分别翻译，不能省略或重复。"
         taken = {i for g in groups for i in g["ids"]}
         # Lines the model deliberately left alone (logos etc.) are neither orphans nor leftovers.
         keep = sorted({i for i in result.get("keep") or [] if isinstance(i, int) and 0 <= i < len(lines)} - taken)
         orphans = [i for i in range(len(lines)) if i not in taken and i not in keep
                    and not re.match(r"(page|p\.)\s*\d+\W*$", lines[i]["text"], re.I)]
-        if orphans and groups:  # the model skipped lines: ask (text only) whether they are covered
+        if orphans and (groups or dropped):  # the model skipped lines: ask (text only) whether they are covered
             extra = _ask_model(job, client, page, image, {
                 "existing": [{"ids": g["ids"], "tr": g.get("tr") or g.get("zh") or ""} for g in groups],
-                "orphans": [items[i] for i in orphans]}, index, ORPHAN_PROMPT)
+                "orphans": [items[i] for i in orphans]}, index,
+                ORPHAN_PROMPT + (REGROUP_HINT if dropped else ""))
             for i in extra.get("covered") or []:
                 if isinstance(i, int) and i in orphans and i not in taken:
                     n = _nearest_group(lines, groups, i)

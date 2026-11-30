@@ -407,6 +407,33 @@ class ScanWorkerTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIn("[0, 1]", calls[1]["system"])
 
+    def test_page_that_still_crosses_columns_is_regrouped_instead_of_failing_the_order(self):
+        pdf = self.root / "columns2.pdf"
+        with scan_pipeline.pymupdf.open() as doc:
+            page = doc.new_page(width=400, height=300)
+            page.insert_text((20, 40), "Left column text", fontsize=12)
+            page.insert_text((210, 40), "Right column text", fontsize=12)
+            doc.save(pdf)
+        crossed = {"groups": [{"ids": [0, 1], "tr": "合并的译文"}], "keep": []}
+        regrouped = {"covered": [], "groups": [{"ids": [0], "tr": "左栏译文"}, {"ids": [1], "tr": "右栏译文"}]}
+        client, calls = self._model([crossed, crossed, regrouped])
+        result = scan_pipeline.translate_page(self._job("stubborn"), client, pdf, pdf, 0)
+        self.assertEqual([g["ids"] for g in result["groups"]], [[0], [1]])
+        self.assertEqual(len(calls), 3, "two grouping attempts, then the orphan pass for the dropped group")
+        self.assertIn(scan_pipeline.REGROUP_HINT.strip(), calls[2]["system"])
+
+    def test_page_that_keeps_crossing_even_when_regrouped_leaves_those_lines_alone(self):
+        pdf = self.root / "columns3.pdf"
+        with scan_pipeline.pymupdf.open() as doc:
+            page = doc.new_page(width=400, height=300)
+            page.insert_text((20, 40), "Left column text", fontsize=12)
+            page.insert_text((210, 40), "Right column text", fontsize=12)
+            doc.save(pdf)
+        crossed = {"groups": [{"ids": [0, 1], "tr": "合并的译文"}], "keep": []}
+        client, _ = self._model([crossed, crossed, {"covered": [], "groups": [{"ids": [0, 1], "tr": "仍然合并"}]}])
+        result = scan_pipeline.translate_page(self._job("hopeless"), client, pdf, pdf, 0)
+        self.assertEqual(result["groups"], [], "never a crossing group: the lines stay as printed")
+
     def test_orphan_uses_its_own_column_even_when_the_other_is_closer(self):
         rect = scan_pipeline.pymupdf.Rect
         lines = [{"bbox": rect(*box), "text": "Example line"} for box in
