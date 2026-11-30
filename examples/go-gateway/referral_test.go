@@ -214,7 +214,7 @@ func TestPointsLoginDailyCapAndChinaDay(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if s.pay.referrals.credit("host") != 100 || s.pay.referrals.credit("friend") != 100 {
+	if s.pay.referrals.credit("host") != 200 || s.pay.referrals.credit("friend") != 100 {
 		t.Fatal("duplicate first login")
 	}
 	for i := 0; i < 10; i++ {
@@ -222,10 +222,10 @@ func TestPointsLoginDailyCapAndChinaDay(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if s.pay.referrals.credit("host") != pointsBalanceLimit {
-		t.Fatal("balance cap")
+	if s.pay.referrals.credit("host") != 1200 {
+		t.Fatal("bonuses should bypass the balance cap")
 	}
-	if n, err := s.pay.referrals.claim("host", now); n != 0 || err != nil {
+	if n, err := s.pay.referrals.claim("host", now); n != dailyClaimReward || err != nil {
 		t.Fatal(n, err)
 	}
 	if n, err := s.pay.referrals.claim("friend", now); n != dailyClaimReward || err != nil {
@@ -244,7 +244,7 @@ func TestPointsLoginDailyCapAndChinaDay(t *testing.T) {
 	if err := s.pay.referrals.login("friend0", inviter.Code, tomorrow); err != nil {
 		t.Fatal(err)
 	}
-	if s.pay.referrals.credit("host") != pointsBalanceLimit-100+dailyClaimReward {
+	if s.pay.referrals.credit("host") != 1200+dailyClaimReward-100+dailyClaimReward {
 		t.Fatal("capped event replayed tomorrow")
 	}
 	if s.pay.referrals.credit("friend9") != 100 {
@@ -277,7 +277,7 @@ func TestPointsLoginRollbackAndKnownUsers(t *testing.T) {
 	if err := s.pay.referrals.login("known", host.Code, now); err != nil {
 		t.Fatal(err)
 	}
-	if s.pay.referrals.credit("known") != 0 {
+	if s.pay.referrals.credit("known") != 100 {
 		t.Fatal("existing user invited")
 	}
 }
@@ -424,7 +424,7 @@ func TestPointsBalanceCapAndFullClaimRetry(t *testing.T) {
 	if n, err := r.claim("owner", now); err != nil || n != 0 || r.credit("owner") != 380 {
 		t.Fatalf("existing balance: %d %v", n, err)
 	}
-	if _, err := r.reserve("owner", 90); err != nil {
+	if _, err := r.reserve("owner", 290); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := r.claim("owner", now); err != nil || n != 10 || r.credit("owner") != pointsBalanceLimit {
@@ -440,8 +440,8 @@ func TestPointsBalanceCapAndFullClaimRetry(t *testing.T) {
 	if err := r.login("friend-cap", host.Code, now); err != nil {
 		t.Fatal(err)
 	}
-	if r.credit("owner") != pointsBalanceLimit || r.credit("friend-cap") != 100 {
-		t.Fatal("invitation cap")
+	if r.credit("owner") != pointsBalanceLimit+pointsReward || r.credit("friend-cap") != 100 {
+		t.Fatal("invitation bonus should bypass the cap")
 	}
 	if _, err := r.reserve("owner", 100); err != nil {
 		t.Fatal(err)
@@ -449,7 +449,7 @@ func TestPointsBalanceCapAndFullClaimRetry(t *testing.T) {
 	if err := r.login("friend-cap", host.Code, now.Add(24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if r.credit("owner") != pointsBalanceLimit-100 {
+	if r.credit("owner") != pointsBalanceLimit {
 		t.Fatal("capped invitation replayed")
 	}
 	wallet, err := r.wallet("owner", now)

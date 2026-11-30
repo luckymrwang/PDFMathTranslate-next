@@ -116,7 +116,7 @@ func (s *ReferralStore) reserve(owner string, pages int) (int, error) {
 		return 0, err
 	}
 	used := min(balance, max(0, pages))
-	if _, err := tx.Exec("UPDATE referral_users SET credit=credit-? WHERE openid=?", used, owner); err != nil {
+	if _, err := tx.Exec("UPDATE referral_users SET credit=credit-?, bonus_credit=min(bonus_credit,credit-?) WHERE openid=?", used, used, owner); err != nil {
 		return 0, err
 	}
 	return used, tx.Commit()
@@ -137,7 +137,7 @@ func (s *ReferralStore) restore(owner string, pages int) error {
 	return tx.Commit()
 }
 
-func returnOrderTx(tx *databaseTx, owner, orderID string, pages int) error {
+func returnOrderTx(tx *databaseTx, owner, orderID string, points, bonus int) error {
 	if _, err := referralUserTx(tx, owner); err != nil {
 		return err
 	}
@@ -152,17 +152,17 @@ func returnOrderTx(tx *databaseTx, owner, orderID string, pages int) error {
 	if n == 0 {
 		return nil
 	}
-	if _, err = tx.Exec("INSERT INTO points_ledger(event_key,openid,delta,day,kind) VALUES(?,?,?,'','return')", "return:"+orderID, owner, pages); err != nil {
+	if _, err = tx.Exec("INSERT INTO points_ledger(event_key,openid,delta,day,kind) VALUES(?,?,?,'','return')", "return:"+orderID, owner, points); err != nil {
 		return err
 	}
-	_, err = tx.Exec("UPDATE referral_users SET credit=credit+? WHERE openid=?", pages, owner)
+	_, err = tx.Exec("UPDATE referral_users SET credit=credit+?, bonus_credit=bonus_credit+? WHERE openid=?", points, bonus, owner)
 	return err
 }
 
 // Settlement and the state that causes it are committed together.
 func settleOrderTx(tx *databaseTx, order *PayOrder) error {
 	if order.CreditPoints > 0 && !order.CreditReturned && order.creditReleased() {
-		if err := returnOrderTx(tx, order.OpenID, order.ID, order.CreditPoints); err != nil {
+		if err := returnOrderTx(tx, order.OpenID, order.ID, order.CreditPoints, order.BonusPointsSpent); err != nil {
 			return err
 		}
 		order.CreditReturned = true
@@ -210,17 +210,17 @@ func logReferral(action, orderID string, err error) {
 }
 
 const pointsPerPage = 10
-const dailyPointsLimit = 300
-const pointsBalanceLimit = 300
+const dailyPointsLimit = 100
+const pointsBalanceLimit = 100
 const pointsReward = 100
 
 // dailyClaimReward is the free daily claim; invitations keep pointsReward.
-const dailyClaimReward = 20
+const dailyClaimReward = 10
 
 // Rewarded video ads add points on top of the daily claim and share its daily
 // and balance caps. WeChat offers no server-side proof that an ad was watched,
 // so the per-day count is the only limit a scripted client cannot bypass.
-const adPointsReward = 20
+const adPointsReward = 10
 const adDailyLimit = 5
 
 // enginePointsPerPage lists the engines whose pages points can redeem and the
@@ -251,28 +251,27 @@ func migratePoints(tx *databaseTx) error {
 	return nil
 }
 
-// Every earning event is recorded even if capped, so it cannot be replayed tomorrow.
-// Ad rewards that award nothing are not recorded, so a capped view is not counted.
+// Signup and invitation bonuses share the spendable wallet but do not use
+// the daily earning allowance or the capped portion of the balance.
 func earnPointsTx(tx *databaseTx, owner, event, day, kind string, amount int) (int, error) {
-	user, err := referralUserTx(tx, owner)
-	if err != nil {
+	if _, err := referralUserTx(tx, owner); err != nil {
 		return 0, err
 	}
-	// A full wallet does not consume the daily claim or an ad view; invite events remain final.
-	if kind != "invite" && user.Credit >= pointsBalanceLimit {
-		return 0, nil
+	bonus := kind == "invite" || kind == "signup"
+	awarded := amount
+	if !bonus {
+		var balance, earned int
+		if err := tx.QueryRow(`SELECT credit-bonus_credit,
+			coalesce((SELECT earned FROM points_daily WHERE openid=? AND day=?),0)
+			FROM referral_users WHERE openid=?`, owner, day, owner).Scan(&balance, &earned); err != nil {
+			return 0, err
+		}
+		awarded = min(amount, min(dailyPointsLimit-earned, pointsBalanceLimit-balance))
+		if awarded <= 0 {
+			return 0, nil
+		}
 	}
-	if _, err := tx.Exec("INSERT OR IGNORE INTO points_daily(openid,day) VALUES(?,?)", owner, day); err != nil {
-		return 0, err
-	}
-	var earned int
-	if err := tx.QueryRow("SELECT earned FROM points_daily WHERE openid=? AND day=?", owner, day).Scan(&earned); err != nil {
-		return 0, err
-	}
-	awarded := min(amount, min(max(0, dailyPointsLimit-earned), max(0, pointsBalanceLimit-user.Credit)))
-	if kind == "ad" && awarded == 0 {
-		return 0, nil
-	}
+
 	result, err := tx.Exec("INSERT OR IGNORE INTO points_ledger(event_key,openid,delta,day,kind) VALUES(?,?,?,?,?)", event, owner, awarded, day, kind)
 	if err != nil {
 		return 0, err
@@ -281,14 +280,21 @@ func earnPointsTx(tx *databaseTx, owner, event, day, kind string, amount int) (i
 	if err != nil || n == 0 {
 		return 0, err
 	}
-	claimed := 0
-	if kind == "daily" {
-		claimed = 1
+	bonusAwarded := 0
+	if bonus {
+		bonusAwarded = awarded
+	} else {
+		claimed := 0
+		if kind == "daily" {
+			claimed = 1
+		}
+		if _, err = tx.Exec(`INSERT INTO points_daily(openid,day,earned,claimed) VALUES(?,?,?,?)
+			ON CONFLICT(openid,day) DO UPDATE SET earned=earned+excluded.earned,
+			claimed=max(claimed,excluded.claimed)`, owner, day, awarded, claimed); err != nil {
+			return 0, err
+		}
 	}
-	if _, err = tx.Exec("UPDATE points_daily SET earned=earned+?,claimed=max(claimed,?) WHERE openid=? AND day=?", awarded, claimed, owner, day); err != nil {
-		return 0, err
-	}
-	_, err = tx.Exec("UPDATE referral_users SET credit=credit+? WHERE openid=?", awarded, owner)
+	_, err = tx.Exec("UPDATE referral_users SET credit=credit+?, bonus_credit=bonus_credit+? WHERE openid=?", awarded, bonusAwarded, owner)
 	return awarded, err
 }
 func (s *ReferralStore) login(owner, ref string, now time.Time) error {
@@ -305,6 +311,11 @@ func (s *ReferralStore) login(owner, ref string, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	if n == 1 {
+		if _, err := earnPointsTx(tx, owner, "signup:"+owner, pointsDay(now), "signup", pointsReward); err != nil {
+			return err
+		}
+	}
 	if n == 1 && ref != "" {
 		var inviter string
 		err = tx.QueryRow("SELECT openid FROM referral_users WHERE code=? AND openid<>?", ref, owner).Scan(&inviter)
@@ -315,10 +326,8 @@ func (s *ReferralStore) login(owner, ref string, now time.Time) error {
 			if _, err = tx.Exec("INSERT INTO referral_rewards(inviter,invitee) VALUES(?,?)", inviter, owner); err != nil {
 				return err
 			}
-			for _, who := range []string{owner, inviter} {
-				if _, err = earnPointsTx(tx, who, "invite:"+owner+":"+who, pointsDay(now), "invite", pointsReward); err != nil {
-					return err
-				}
+			if _, err = earnPointsTx(tx, inviter, "invite:"+owner+":"+inviter, pointsDay(now), "invite", pointsReward); err != nil {
+				return err
 			}
 		}
 	}
@@ -366,7 +375,7 @@ func (s *ReferralStore) claimAd(owner string, now time.Time) (int, error) {
 	return awarded, tx.Commit()
 }
 func (s *ReferralStore) wallet(owner string, now time.Time) (map[string]any, error) {
-	var balance, earned, claimed int
+	var bonus, earned, claimed int
 	tx, err := beginDatabaseTx(s.db)
 	if err != nil {
 		return nil, err
@@ -376,7 +385,9 @@ func (s *ReferralStore) wallet(owner string, now time.Time) (map[string]any, err
 	if err != nil {
 		return nil, err
 	}
-	balance = user.Credit
+	if err := tx.QueryRow("SELECT bonus_credit FROM referral_users WHERE openid=?", owner).Scan(&bonus); err != nil {
+		return nil, err
+	}
 	err = tx.QueryRow("SELECT earned,claimed FROM points_daily WHERE openid=? AND day=?", owner, pointsDay(now)).Scan(&earned, &claimed)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -385,7 +396,7 @@ func (s *ReferralStore) wallet(owner string, now time.Time) (map[string]any, err
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ad_reward": adPointsReward, "ad_limit": adDailyLimit, "ad_views": adViews, "points_balance": balance, "points_balance_limit": pointsBalanceLimit, "daily_earned": earned, "daily_limit": dailyPointsLimit, "daily_claimed": claimed != 0, "daily_reward": dailyClaimReward, "reward_points": pointsReward, "points_per_page": pointsPerPage, "engine_points_per_page": enginePointsPerPage, "points_enabled": true}, tx.Commit()
+	return map[string]any{"ad_reward": adPointsReward, "ad_limit": adDailyLimit, "ad_views": adViews, "points_balance": user.Credit, "bonus_points_balance": bonus, "points_balance_limit": pointsBalanceLimit, "daily_earned": earned, "daily_limit": dailyPointsLimit, "daily_claimed": claimed != 0, "daily_reward": dailyClaimReward, "reward_points": pointsReward, "points_per_page": pointsPerPage, "engine_points_per_page": enginePointsPerPage, "points_enabled": true}, tx.Commit()
 }
 func (s *Server) handlePointsClaim(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {

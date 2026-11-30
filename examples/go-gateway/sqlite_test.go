@@ -305,7 +305,7 @@ func TestVersionOnePointsMigrationSeedsOldUsers(t *testing.T) {
  INSERT INTO referral_users(openid,code,credit) VALUES('host','ABCDEFGH',7);
  INSERT INTO referral_rewards(inviter,invitee) VALUES('host','friend');
  INSERT INTO orders(id,record) VALUES('old','{"ID":"old","OpenID":"buyer","CreditPages":3,"State":"pending"}');
- DELETE FROM points_logins; PRAGMA user_version=1;`)
+ DELETE FROM points_logins; ALTER TABLE referral_users DROP COLUMN bonus_credit; PRAGMA user_version=1;`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +338,7 @@ func TestVersionOnePointsMigrationSeedsOldUsers(t *testing.T) {
 		t.Fatal("conversion repeated")
 	}
 	var version int
-	if err := store.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+	if err := store.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 3 {
 		t.Fatal("version marker regressed", version, err)
 	}
 	if err := store.update("old", func(o *PayOrder) error { o.State = "closed"; o.PaymentClosed = true; return nil }); err != nil {

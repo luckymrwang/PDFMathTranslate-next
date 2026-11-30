@@ -187,6 +187,7 @@ type PayOrder struct {
 	ReferredBy       string
 	CreditPages      int
 	CreditPoints     int
+	BonusPointsSpent int `json:",omitempty"`
 	CreditReturned   bool
 	CreditReturnedAt int64 `json:",omitempty"`
 	// PaymentClosed records a platform-confirmed terminal unpaid order.
@@ -355,15 +356,16 @@ func (s *OrderStore) addPurchase(order *PayOrder, billed, free int, price func(*
 	// Bing and DeepSeek pages can be redeemed with points (10 per page); the
 	// remaining pages are charged at the engine's cash price.
 	if per := enginePointsPerPage[candidate.Engine]; per > 0 {
-		var balance int
-		err := tx.QueryRow("SELECT credit FROM referral_users WHERE openid=?", candidate.OpenID).Scan(&balance)
+		var balance, bonus int
+		err := tx.QueryRow("SELECT credit,bonus_credit FROM referral_users WHERE openid=?", candidate.OpenID).Scan(&balance, &bonus)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		candidate.CreditPages = min(balance/per, billed)
 		candidate.CreditPoints = candidate.CreditPages * per
 		if candidate.CreditPages > 0 {
-			if _, err := tx.Exec("UPDATE referral_users SET credit=credit-? WHERE openid=?", candidate.CreditPoints, candidate.OpenID); err != nil {
+			candidate.BonusPointsSpent = max(0, candidate.CreditPoints-(balance-bonus))
+			if _, err := tx.Exec("UPDATE referral_users SET credit=credit-?, bonus_credit=bonus_credit-? WHERE openid=?", candidate.CreditPoints, candidate.BonusPointsSpent, candidate.OpenID); err != nil {
 				return err
 			}
 		}

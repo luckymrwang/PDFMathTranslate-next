@@ -52,7 +52,7 @@ func openDatabase(dir string) (*sql.DB, error) {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return nil, err
 	}
-	if version > 2 {
+	if version > 3 {
 		return nil, fmt.Errorf("unsupported database version %d", version)
 	}
 	tx, err := beginDatabaseTx(db)
@@ -106,6 +106,17 @@ func openDatabase(dir string) (*sql.DB, error) {
 	}
 	if version < 2 {
 		if err := migratePoints(tx); err != nil {
+			return nil, err
+		}
+	}
+	if version < 3 {
+		if _, err := tx.Exec(`ALTER TABLE referral_users ADD COLUMN bonus_credit INTEGER NOT NULL DEFAULT 0
+			CHECK(bonus_credit >= 0 AND bonus_credit <= credit);
+			UPDATE referral_users SET bonus_credit=min(credit, coalesce((
+				SELECT sum(delta) FROM points_ledger WHERE openid=referral_users.openid AND kind='invite'),0));
+			UPDATE points_daily SET earned=max(0,earned-coalesce((
+				SELECT sum(delta) FROM points_ledger WHERE openid=points_daily.openid AND day=points_daily.day AND kind='invite'),0));
+			PRAGMA user_version=3;`); err != nil {
 			return nil, err
 		}
 	}
