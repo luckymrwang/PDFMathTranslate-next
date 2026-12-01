@@ -206,6 +206,20 @@ class ScanWorkerTest(unittest.TestCase):
         self.assertEqual(fake.uploads, {"dual": True})
         self.assertIn(("POST", "/worker/scan/T1/release"), fake.calls)
 
+    def test_stuck_worker_restarts_only_after_the_limit_and_recovers(self):
+        now = [0.0]
+        stuck = scan_worker.Stuck(900, clock=lambda: now[0])
+        self.assertFalse(stuck.bad())
+        now[0] = 900
+        self.assertFalse(stuck.bad())  # exactly at the limit: keep waiting
+        now[0] = 901
+        self.assertTrue(stuck.bad())
+        stuck.ok()  # one good poll starts the clock over
+        now[0] = 5000
+        self.assertFalse(stuck.bad())
+        now[0] = 5901
+        self.assertTrue(stuck.bad())
+
     def test_night_hours_sleep_between_polls(self):
         at = lambda h: datetime.datetime(2026, 11, 14, h, 30)  # noqa: E731
         self.assertEqual(scan_worker.night_idle(at(2)), 1500)

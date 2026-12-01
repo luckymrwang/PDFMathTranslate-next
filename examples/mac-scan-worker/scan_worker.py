@@ -378,6 +378,30 @@ def night_idle(now: datetime.datetime | None = None) -> int:
     return int(setting("NIGHT_IDLE_SECONDS", "1500")) if inside else 0
 
 
+class Stuck:
+    """Restart the process when it has been unable to work for too long.
+
+    A worker once sat in "model proxy unavailable" for hours while a fresh process on the
+    same Mac reached the proxy and the gateway at once, so waiting alone does not heal it.
+    Exiting lets launchd (KeepAlive) start a clean process; nothing is in flight in the
+    states that call this, and a restart keeps no state that matters (the order cache and
+    current.json live on disk).
+    """
+
+    def __init__(self, limit: float, clock=time.monotonic):
+        self.limit, self.clock, self.since = limit, clock, None
+
+    def ok(self):
+        self.since = None
+
+    def bad(self) -> bool:
+        """Record a failed cycle; True once failures have lasted longer than the limit."""
+        now = self.clock()
+        if self.since is None:
+            self.since = now
+        return now - self.since > self.limit
+
+
 def run_forever():
     gateway = Gateway(setting("GATEWAY_URL"), setting("SCAN_WORKER_TOKEN"))
     client = model_client()
@@ -390,6 +414,7 @@ def run_forever():
     subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
     log.info("scan worker started; gateway %s", setting("GATEWAY_URL"))
     last_problem = ""
+    stuck = Stuck(float(setting("STUCK_RESTART_SECONDS", "900")))
     while True:
         idle = night_idle()
         try:
@@ -398,6 +423,9 @@ def run_forever():
                 continue
             problem = ready(client)
             if problem:
+                if stuck.bad() and not CURRENT:
+                    log.error("unable to take orders for over %ss (%s); restarting the process", stuck.limit, problem)
+                    sys.exit(1)
                 if problem != last_problem:
                     log.error("not taking orders: %s", problem)
                 last_problem = problem
@@ -410,6 +438,7 @@ def run_forever():
             last_problem = ""
             prune(root)
             job_info = gateway.claim(wait=wait, idle=idle)
+            stuck.ok()
             if job_info:
                 log.info("claimed order %s (%s pages, %s, full QA %s)", job_info["id"], job_info.get("pages"),
                          job_info.get("output"), job_info.get("full_qa"))
@@ -419,6 +448,9 @@ def run_forever():
                 continue
         except Exception as exc:  # network trouble: retry shortly
             log.warning("poll failed: %s", exc)
+            if stuck.bad() and not CURRENT:
+                log.error("polling has failed for over %ss; restarting the process", stuck.limit)
+                sys.exit(1)
             time.sleep(30)
             continue
         if idle:
