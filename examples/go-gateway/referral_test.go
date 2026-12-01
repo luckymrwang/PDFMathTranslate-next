@@ -222,8 +222,9 @@ func TestPointsLoginDailyCapAndChinaDay(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if s.pay.referrals.credit("host") != 1200 {
-		t.Fatal("bonuses should bypass the balance cap")
+	// Only the first two new users of the day earn the inviter a bonus.
+	if s.pay.referrals.credit("host") != 100+inviteDailyLimit*pointsReward {
+		t.Fatal("bonuses should bypass the balance cap but stop at the daily invite limit")
 	}
 	if n, err := s.pay.referrals.claim("host", now); n != dailyClaimReward || err != nil {
 		t.Fatal(n, err)
@@ -244,7 +245,7 @@ func TestPointsLoginDailyCapAndChinaDay(t *testing.T) {
 	if err := s.pay.referrals.login("friend0", inviter.Code, tomorrow); err != nil {
 		t.Fatal(err)
 	}
-	if s.pay.referrals.credit("host") != 1200+dailyClaimReward-100+dailyClaimReward {
+	if s.pay.referrals.credit("host") != 100+inviteDailyLimit*pointsReward+dailyClaimReward-100+dailyClaimReward {
 		t.Fatal("capped event replayed tomorrow")
 	}
 	if s.pay.referrals.credit("friend9") != 100 {
@@ -253,6 +254,52 @@ func TestPointsLoginDailyCapAndChinaDay(t *testing.T) {
 	wallet, err := s.pay.referrals.wallet("host", tomorrow)
 	if err != nil || wallet["daily_earned"] != dailyClaimReward || wallet["daily_claimed"] != true {
 		t.Fatal(wallet, err)
+	}
+}
+
+func TestInviteLimits(t *testing.T) {
+	s := testPayServer(t)
+	r := s.pay.referrals
+	host, err := r.view("host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := time.Date(2026, 1, 1, 4, 0, 0, 0, time.UTC)
+	invited := func() int { // users recorded as invited by host
+		var count int
+		if err := r.db.QueryRow("SELECT count(*) FROM referral_rewards WHERE inviter='host'").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	for i := 0; i < 5*inviteDailyLimit; i++ { // five days, every day more guests than the daily limit
+		d := day.AddDate(0, 0, i/inviteDailyLimit)
+		for j := 0; j < inviteDailyLimit+1; j++ {
+			if err := r.login(fmt.Sprint("g", i, "-", j), host.Code, d); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// 5 days x 2 = 10 rewarded invitations, the total limit; every extra guest is ignored.
+	if got := invited(); got != inviteTotalLimit {
+		t.Fatal("invitations recorded:", got)
+	}
+	if got := r.credit("host"); got != inviteTotalLimit*pointsReward {
+		t.Fatal("host points:", got)
+	}
+	// Past the total limit nothing is recorded, but the new user keeps the signup bonus.
+	if err := r.login("late", host.Code, day.AddDate(0, 0, 30)); err != nil {
+		t.Fatal(err)
+	}
+	if invited() != inviteTotalLimit || r.credit("host") != inviteTotalLimit*pointsReward || r.credit("late") != pointsReward {
+		t.Fatal("over the total limit", invited(), r.credit("host"), r.credit("late"))
+	}
+	// An ignored guest is not invited later either: a repeat login is not a first login.
+	if err := r.login("g0-2", host.Code, day.AddDate(0, 0, 40)); err != nil {
+		t.Fatal(err)
+	}
+	if invited() != inviteTotalLimit {
+		t.Fatal("ignored guest was recorded later")
 	}
 }
 
@@ -291,7 +338,7 @@ func TestPointsWholePagesAndFailureReturn(t *testing.T) {
 		covered, left int
 	}{
 		{"Bing", 29, 2, 9},
-		{"DeepSeek-V4.1-Flash", 25, 2, 5},
+		{"DeepSeek-V4.1-Flash", 45, 2, 5},
 		{"Google", 29, 0, 29},
 	}
 	for _, c := range cases {
@@ -332,15 +379,15 @@ func TestPointsWholePagesAndFailureReturn(t *testing.T) {
 		})
 	}
 
-	// DeepSeek costs 10 points per page: a balance below one page is never spent.
+	// DeepSeek costs 20 points per page: a balance below one page is never spent.
 	s := testPayServer(t)
 	s.pay.cfg.Enabled = false
-	if err := s.pay.referrals.restore("owner", 9); err != nil {
+	if err := s.pay.referrals.restore("owner", 19); err != nil {
 		t.Fatal(err)
 	}
 	o := PayOrder{ID: "partial", OpenID: "owner", Engine: "DeepSeek-V4.1-Flash", Pages: 2}
 	if err := s.pay.store.addPurchase(&o, 2, 0, func(o *PayOrder, n int) error { return s.pricePurchase(o, n, "ios", "") }); !errors.Is(err, errCashDisabled) ||
-		o.CreditPoints != 0 || s.pay.referrals.credit("owner") != 9 {
+		o.CreditPoints != 0 || s.pay.referrals.credit("owner") != 19 {
 		t.Fatal(o, err)
 	}
 }

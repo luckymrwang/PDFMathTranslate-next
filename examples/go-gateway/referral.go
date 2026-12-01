@@ -214,6 +214,12 @@ const dailyPointsLimit = 100
 const pointsBalanceLimit = 100
 const pointsReward = 100
 
+// An inviter earns the invitation bonus for at most this many new users per day and
+// this many in total. Past either limit the invitation is not recorded at all: the
+// new user still gets the signup bonus, the inviter gets nothing.
+const inviteDailyLimit = 2
+const inviteTotalLimit = 10
+
 // dailyClaimReward is the free daily claim; invitations keep pointsReward.
 const dailyClaimReward = 10
 
@@ -224,10 +230,10 @@ const adPointsReward = 10
 const adDailyLimit = 5
 
 // enginePointsPerPage lists the engines whose pages points can redeem and the
-// points each page costs. Both redeem at the same 10 points per page; only pages
-// the points cannot cover are charged at the engine's cash price (DeepSeek 0.2 元/页).
-// Google and the remaining AI models are cash-only.
-var enginePointsPerPage = map[string]int{"Bing": pointsPerPage, "DeepSeek-V4.1-Flash": pointsPerPage}
+// points each page costs: Bing 10, DeepSeek 20 (its cash price is twice Bing's).
+// Only pages the points cannot cover are charged at the engine's cash price
+// (Bing 0.1 元/页, DeepSeek 0.2 元/页). Google and the remaining AI models are cash-only.
+var enginePointsPerPage = map[string]int{"Bing": pointsPerPage, "DeepSeek-V4.1-Flash": 2 * pointsPerPage}
 
 var chinaTime = time.FixedZone("Asia/Shanghai", 8*60*60)
 
@@ -321,6 +327,18 @@ func (s *ReferralStore) login(owner, ref string, now time.Time) error {
 		err = tx.QueryRow("SELECT openid FROM referral_users WHERE code=? AND openid<>?", ref, owner).Scan(&inviter)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
+		}
+		if err == nil {
+			var today, total int
+			if err = tx.QueryRow("SELECT count(*) FROM points_ledger WHERE openid=? AND day=? AND kind='invite'", inviter, pointsDay(now)).Scan(&today); err != nil {
+				return err
+			}
+			if err = tx.QueryRow("SELECT count(*) FROM referral_rewards WHERE inviter=?", inviter).Scan(&total); err != nil {
+				return err
+			}
+			if today >= inviteDailyLimit || total >= inviteTotalLimit {
+				err = sql.ErrNoRows // over the limit: treated as if there was no invitation
+			}
 		}
 		if err == nil {
 			if _, err = tx.Exec("INSERT INTO referral_rewards(inviter,invitee) VALUES(?,?)", inviter, owner); err != nil {

@@ -353,7 +353,7 @@ func (s *OrderStore) addPurchase(order *PayOrder, billed, free int, price func(*
 		candidate.ScanFreePages = free
 		billed -= free
 	}
-	// Bing and DeepSeek pages can be redeemed with points (10 per page); the
+	// Bing and DeepSeek pages can be redeemed with points (Bing 10, DeepSeek 20 per page); the
 	// remaining pages are charged at the engine's cash price.
 	if per := enginePointsPerPage[candidate.Engine]; per > 0 {
 		var balance, bonus int
