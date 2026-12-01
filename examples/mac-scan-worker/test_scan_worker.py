@@ -906,6 +906,40 @@ class NormalizeTechnicalTest(unittest.TestCase):
         self.assertTrue(any(t.startswith("NB/T47003.1-2022") for t in texts), texts)
         self.assertTrue(any(t.startswith("Pipe ⌀48×4") for t in texts), texts)
 
+    def _pages(self, apple: list[tuple[int, str]], tess: list[tuple[int, str]]):
+        pages = []
+        for rows in (apple, tess):
+            doc = scan_pipeline.pymupdf.open()
+            page = doc.new_page(width=400, height=300)
+            for y, text in rows:
+                page.insert_text((40, y), text, fontsize=10)
+            pages.append((doc, page))
+        return pages[0], pages[1]
+
+    def test_one_word_paragraph_tail_dropped_by_apple_ocr_is_added(self):
+        body = [(40 + 12 * n, f"Line {n} of the paragraph text here") for n in range(6)]
+        (_a, apple), (_t, tess) = self._pages(body, body + [(40 + 12 * 6, "Products.")])
+        texts = [l["text"] for l in scan_pipeline.ocr_lines(apple, tess)]
+        self.assertIn("Products.", texts)
+
+    def test_lone_word_away_from_any_paragraph_is_not_added(self):
+        body = [(40 + 12 * n, f"Line {n} of the paragraph text here") for n in range(6)]
+        (_a, apple), (_t, tess) = self._pages(body, body + [(250, "Products.")])
+        texts = [l["text"] for l in scan_pipeline.ocr_lines(apple, tess)]
+        self.assertNotIn("Products.", texts)
+
+    def test_acronym_dropped_letter_follows_tesseract(self):
+        apple = [(40, "Notify PLK thereof in writing"), (60, "PLHK shall be entitled"), (80, "PLHK agrees")]
+        tess = [(40, "Notify PLHK thereof in writing"), (60, "PLHK shall be entitled"), (80, "PLHK agrees")]
+        (_a, a), (_t, t) = self._pages(apple, tess)
+        texts = [l["text"] for l in scan_pipeline.ocr_lines(a, t)]
+        self.assertEqual(texts[0], "Notify PLHK thereof in writing")
+
+    def test_acronym_tesseract_also_reads_is_left_alone(self):
+        rows = [(40, "The PCB unit"), (60, "PCBA layout"), (80, "PCBA stock")]
+        (_a, a), (_t, t) = self._pages(rows, rows)
+        self.assertEqual(scan_pipeline.ocr_lines(a, t)[0]["text"], "The PCB unit")
+
     def test_tesseract_row_is_split_at_table_borders(self):
         Rect = scan_pipeline.pymupdf.Rect  # noqa: N806 - reads like the class
         row = {"bbox": Rect(688, 175, 802, 184), "text": "A | SHELL | RT-10% |NB/T47013. 2-2015|",

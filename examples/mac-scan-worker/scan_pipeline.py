@@ -455,6 +455,47 @@ def _fit_height(line: dict, typical: float) -> dict:
     return {**line, "bbox": pymupdf.Rect(box.x0, mid - limit / 2, box.x1, mid + limit / 2)}
 
 
+def _paragraph_tail(cell: dict, lines: list[dict], typical: float | None) -> bool:
+    """A one-word last line of a paragraph ("Products."), which Apple OCR often drops.
+
+    It sits right under a line of the same paragraph and starts where that line starts.
+    Left as it is, the word stays in the original English beside the translated paragraph.
+    """
+    if not typical or not re.fullmatch(r"[^\W\d_]{3,}[.,;:)]?", cell["text"].strip()):
+        return False
+    box = cell["bbox"]
+    return any(-0.5 * typical <= box.y0 - l["bbox"].y1 <= 1.5 * typical and abs(box.x0 - l["bbox"].x0) <= 1.5 * typical
+               for l in lines)
+
+
+_ACRONYM = re.compile(r"\b[A-Z]{3,8}\b")
+
+
+def _is_subsequence(short: str, long: str) -> bool:
+    it = iter(long)
+    return all(ch in it for ch in short)
+
+
+def _fix_acronyms(lines: list[dict], backup_lines: list[dict]):
+    """Apple OCR sometimes drops a letter of an acronym that Tesseract reads the same way
+    everywhere else on the page (PLHK read as PLK). Only a token Tesseract never reads, one
+    letter shorter than a token it reads at least twice, is replaced."""
+    seen: dict[str, int] = {}
+    for l in backup_lines:
+        for token in _ACRONYM.findall(l["text"]):
+            seen[token] = seen.get(token, 0) + 1
+    if not seen:
+        return
+    for line in lines:
+        def fix(match):
+            token = match.group(0)
+            if token in seen:
+                return token
+            longer = [t for t, n in seen.items() if n >= 2 and len(t) == len(token) + 1 and _is_subsequence(token, t)]
+            return longer[0] if len(longer) == 1 else token
+        line["text"] = _ACRONYM.sub(fix, line["text"])
+
+
 def ocr_lines(page: pymupdf.Page, backup: pymupdf.Page | None = None) -> list[dict]:
     """Apple OCR lines, plus Tesseract lines where Apple OCR dropped a whole line.
 
@@ -468,12 +509,15 @@ def ocr_lines(page: pymupdf.Page, backup: pymupdf.Page | None = None) -> list[di
     if backup is not None:
         found = [l["bbox"] for l in lines]
         typical = statistics.median(b.height for b in found) if len(found) >= 5 else None
-        cells = [cell for l in _page_lines(backup) for cell in _split_cells(l)]
+        backup_lines = _page_lines(backup)
+        cells = [cell for l in backup_lines for cell in _split_cells(l)]
         # A table cell is often one word ("SHELL", "HEAD"), so a cell needs only a real word.
         extra = [_fit_height(l, typical) if typical else l for l in cells
                  if (len(re.findall(r"[^\W\d_]{2,}", l["text"])) >= 2
-                     or (l.get("cell") and re.search(r"[^\W\d_]{3,}", l["text"])))
+                     or (l.get("cell") and re.search(r"[^\W\d_]{3,}", l["text"]))
+                     or _paragraph_tail(l, lines, typical))
                  and not any(_overlaps(l["bbox"], b) for b in found)]
+        _fix_acronyms(lines, backup_lines)
         if extra:
             lines = sorted(lines + extra, key=lambda l: (round(l["bbox"].y0 / 4), l["bbox"].x0))
     for line in lines:
