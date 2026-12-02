@@ -1219,11 +1219,33 @@ def rule_issues(lines: list[dict], result: dict, info: list[dict], lang_in: str 
     for item in info:
         if item["fs"] < 5.5 or item["scale"] < 0.7:
             text = " ".join(lines[i]["text"] for i in item["ids"] if 0 <= i < len(lines))
+            # Stamps, signatures and scan specks OCR into fragments ("HGI", "ned be"): not text a
+            # customer reads, and a redo cannot improve them.
+            if not _looks_like_prose(text, lang_in):
+                continue
             if item["scale"] == 0:
                 issues.append(f"{LEFTOVER}排版区域与邻近文字冲突：{text[:40]}")
             else:
                 issues.append(f"译文过挤或字号过小（{item['fs']}pt）：{text[:40]}")
     return issues
+
+
+RULE_PREFIXES = (LEFTOVER, "译文过挤")
+
+
+def reportable(issues: list[str]) -> list[str]:
+    """What the customer is told: the vision review's findings only.
+
+    Rule findings decide which pages get reviewed and feed the redo, but they are
+    heuristics on OCR text (often fragments of stamps and noise); listing them made
+    clean pages look defective in the delivery note.
+    """
+    return [i for i in issues if not i.startswith(RULE_PREFIXES)]
+
+
+def _problem_items(problems: dict[int, list[str]]) -> list[dict]:
+    items = ((i, reportable(problems[i])) for i in sorted(problems))
+    return [{"page": i + 1, "issues": issues} for i, issues in items if issues]
 
 
 def review_page(job: Job, client, original: pymupdf.Page, translated: pymupdf.Page) -> list[str]:
@@ -1396,7 +1418,7 @@ def process(job: Job, client) -> dict:
             _render(job, upright, ocr, tess, total, sorted({i // CHUNK for i in redo}), 94, 96)
             problems = _quality_check(job, client, upright, ocr, tess, redo, 96, 98)
         job.report = {"pages": total, "terms": terms, "redone": len(found),
-                      "problems": [{"page": i + 1, "issues": problems[i]} for i in sorted(problems)]}
+                      "problems": _problem_items(problems)}
     elif job.light_qa:
         _light_quality_check(job, client, upright, ocr, tess, total)
 
@@ -1461,7 +1483,7 @@ def _light_quality_check(job: Job, client, upright, ocr, tess, total):
         report["review_error"] = f"{type(exc).__name__}: {exc}"[:200]
         problems = {}
     report["redone"] = len(found)
-    report["problems"] = [{"page": i + 1, "issues": problems[i]} for i in sorted(problems)]
+    report["problems"] = _problem_items(problems)
 
 
 def cleanup(workdir: Path):

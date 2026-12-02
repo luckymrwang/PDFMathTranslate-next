@@ -246,6 +246,16 @@ class ScanWorkerTest(unittest.TestCase):
         ok = {"groups": [{"ids": [0], "tr": "九十（90）日内"}, {"ids": [1], "tr": "这句话"}]}
         self.assertEqual(scan_pipeline.rule_issues(lines, ok, [{"ids": [0], "fs": 9, "scale": 1}]), [])
 
+    def test_stamp_fragments_are_not_flagged_and_reports_list_only_review_findings(self):
+        rect = scan_pipeline.pymupdf.Rect
+        lines = [{"bbox": rect(0, 0, 50, 10), "text": "HGI"}, {"bbox": rect(0, 20, 50, 30), "text": "ned be"}]
+        info = [{"ids": [0], "fs": 4.0, "scale": 0.5}, {"ids": [1], "fs": 0, "scale": 0}]
+        self.assertEqual(scan_pipeline.rule_issues(lines, {"groups": [], "keep": [0, 1]}, info), [])
+        mixed = ["残留原文：排版区域与邻近文字冲突：x y z", "译文过挤或字号过小（4.3pt）：x", "右上角漏译结束时间"]
+        self.assertEqual(scan_pipeline.reportable(mixed), ["右上角漏译结束时间"])
+        self.assertEqual(scan_pipeline._problem_items({0: mixed[:2], 5: mixed}),
+                         [{"page": 6, "issues": ["右上角漏译结束时间"]}])
+
     def test_large_pages_are_shrunk_below_the_model_patch_limit(self):
         import base64
         drawing_doc, a4_doc = scan_pipeline.pymupdf.open(), scan_pipeline.pymupdf.open()
