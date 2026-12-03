@@ -1019,11 +1019,14 @@ def _render_chunk(task):
 # ocrmypdf --force-ocr rasterizes every page as a lossless image at up to 400 dpi, so a
 # 0.3 MB scan came back as a 30 MB result that took minutes to upload. OCR and review
 # keep the full images; only the delivered PDF is recompressed to JPEG, never below the
-# customer's own scan: the target is the source's resolution, kept within
-# RESULT_DPI_RANGE. MuPDF halves an image while it is at least twice the target, so a
-# 400 dpi page of a 71 dpi scan ends at 200 dpi and a 300 dpi scan stays at 300 dpi.
+# customer's own scan: the target is the source's resolution plus RESULT_DPI_MARGIN,
+# kept within RESULT_DPI_RANGE. The floor is low on purpose: a 72 dpi scan of a poster-size
+# page (36x51 in) raised to 150 dpi became 41 MP per page and an 79 MB result from a
+# 6.6 MB file, with no detail the customer's scan ever had. MuPDF halves an image while
+# it is at least twice the target, so a 400 dpi page of a 71 dpi scan ends at ~90 dpi.
 # The translation is vector text, so this only touches the scanned background.
-RESULT_DPI_RANGE = (150, 300)
+RESULT_DPI_RANGE = (72, 300)
+RESULT_DPI_MARGIN = 1.25
 RESULT_JPEG_QUALITY = 85
 
 
@@ -1043,7 +1046,7 @@ def source_dpi(path: Path) -> int:
                 if area <= 0 or box.width * box.height < area / 3 or box.width <= 0:
                     continue
                 best = max(best, info["width"] / (box.width / 72), info["height"] / (box.height / 72))
-    return int(min(max(best or high, low), high))
+    return int(min(max(best * RESULT_DPI_MARGIN if best else high, low), high))
 
 
 # ---------------------------------------------------------------- long pages
@@ -1133,12 +1136,39 @@ def stitch_tiles(path: Path, layout: list[list[float]]):
     path.with_suffix(".stitched.pdf").replace(path)
 
 
+def _shrink_to_dpi(doc: pymupdf.Document, dpi: int):
+    """Scale page-covering images that are still sharper than dpi down to dpi.
+
+    rewrite_images only halves, so a 300 dpi OCR image of a 72 dpi poster-size scan stops
+    at 150 dpi: four times the customer's pixels. This lands exactly on the target.
+    """
+    done = set()
+    for page in doc:
+        for info in page.get_image_info(xrefs=True):
+            xref = info["xref"]
+            box = pymupdf.Rect(info["bbox"]) & page.rect
+            if not xref or xref in done or box.width <= 0 or box.height <= 0:
+                continue
+            width, height = info["width"], info["height"]
+            have = max(width / (info["bbox"][2] - info["bbox"][0]), 0) * 72
+            if have <= dpi * 1.1 or doc.xref_get_key(xref, "SMask")[0] != "null":
+                continue
+            done.add(xref)
+            scale = dpi / have
+            pix = pymupdf.Pixmap(doc, xref)
+            if pix.alpha or pix.colorspace is None:
+                continue
+            small = pymupdf.Pixmap(pix, max(1, round(width * scale)), max(1, round(height * scale)))
+            page.replace_image(xref, stream=small.tobytes("jpeg", jpg_quality=RESULT_JPEG_QUALITY))
+
+
 def _merge(parts: list[Path], dest: Path, dpi: int = RESULT_DPI_RANGE[1]):
     out = pymupdf.open()
     for part in parts:
         with pymupdf.open(part) as doc:
             out.insert_pdf(doc)
     out.rewrite_images(dpi_threshold=dpi + 1, dpi_target=dpi, quality=RESULT_JPEG_QUALITY)
+    _shrink_to_dpi(out, dpi)
     out.set_metadata({"producer": "pdfmath scan worker", "title": "translated"})
     out.save(dest, garbage=4, deflate=True)
 

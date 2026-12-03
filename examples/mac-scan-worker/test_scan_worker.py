@@ -669,8 +669,11 @@ class ScanWorkerTest(unittest.TestCase):
         return width
 
     def test_delivered_pdf_shrinks_the_ocr_images_of_a_low_res_scan(self):
-        # A 71 dpi scan comes back from ocrmypdf as a lossless 400 dpi image per page.
-        self.assertEqual(self._merged_image(284, 1600), 800)  # 400 -> 200 dpi
+        # A 71 dpi scan comes back from ocrmypdf as a lossless 400 dpi image per page; it
+        # is scaled to the scan's resolution plus 25%, never to a multiple of it.
+        width = self._merged_image(284, 1600)
+        self.assertEqual(width, round(1600 * 88 / 400))  # 400 -> 88 dpi
+        self.assertGreaterEqual(width, 284)  # never fewer pixels than the customer's scan
 
     def test_delivered_pdf_keeps_the_resolution_of_a_sharp_scan(self):
         # A 300 dpi scan stays at 300 dpi; only the lossless image becomes a JPEG.
@@ -678,7 +681,7 @@ class ScanWorkerTest(unittest.TestCase):
 
     def test_source_dpi_reads_the_sharpest_page_within_range(self):
         path = self.root / "s.pdf"
-        for px, want in ((284, 150), (800, 200), (2400, 300)):  # 71, 200, 600 dpi
+        for px, want in ((284, 88), (800, 250), (2400, 300)):  # 71, 200, 600 dpi
             self._image_pdf(path, px, 288, 162)
             self.assertEqual(scan_pipeline.source_dpi(path), want, px)
         with scan_pipeline.pymupdf.open() as doc:  # vector pages: OCR rasterizes them sharp
