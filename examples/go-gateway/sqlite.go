@@ -84,6 +84,13 @@ func openDatabase(dir string) (*sql.DB, error) {
   inviter TEXT NOT NULL REFERENCES referral_users(openid),
   CHECK(invitee <> inviter)
  );
+ CREATE TABLE IF NOT EXISTS oversize_rejects (
+  at INTEGER NOT NULL,
+  source TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  user TEXT NOT NULL
+ );
+ CREATE INDEX IF NOT EXISTS oversize_rejects_at ON oversize_rejects(at);
  CREATE TABLE IF NOT EXISTS referral_returns (
   order_id TEXT PRIMARY KEY,
   openid TEXT NOT NULL REFERENCES referral_users(openid)

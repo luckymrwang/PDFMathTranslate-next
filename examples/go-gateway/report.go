@@ -152,6 +152,8 @@ func (s *Server) dailyReport(now time.Time) (string, string) {
 		lines = append(lines, "", "扫描件在 Mac 终端执行："+macCommand("adopt <订单号>"))
 	}
 
+	lines = append(lines, s.oversizeSection(yesterday, today)...)
+
 	pending := len(unresolved) + len(hanging) + len(held)
 	title := "每日巡检：一切正常"
 	if pending > 0 {

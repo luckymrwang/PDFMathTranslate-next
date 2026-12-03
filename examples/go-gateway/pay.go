@@ -211,7 +211,7 @@ func (s *Server) handlePayOrder(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxPDFBytes+1<<20)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		if isBodyTooLarge(err) {
-			logOversize(r, "upload", r.ContentLength)
+			s.logOversize(r, "upload", r.ContentLength)
 		}
 		writeError(w, 400, "PDF 最大 30 MB")
 		return
@@ -224,7 +224,7 @@ func (s *Server) handlePayOrder(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 	if header.Size > maxPDFBytes {
-		logOversize(r, "upload", header.Size)
+		s.logOversize(r, "upload", header.Size)
 	}
 	if header.Size <= 0 || header.Size > maxPDFBytes || !strings.EqualFold(filepath.Ext(header.Filename), ".pdf") {
 		writeError(w, 400, "请选择不超过 30 MB 的 PDF")
