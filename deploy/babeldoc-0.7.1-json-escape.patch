@@ -1,0 +1,29 @@
+--- a/rust/p2_stages/src/translation/python_semantics.rs
++++ b/rust/p2_stages/src/translation/python_semantics.rs
+@@ -437,6 +437,9 @@
+         while self.offset < bytes.len() {
+             let byte = bytes[self.offset];
+             if escaped {
++                if !matches!(byte, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u') {
++                    return Err(self.error("invalid escape in string"));
++                }
+                 escaped = false;
+                 self.offset += 1;
+                 continue;
+--- /dev/null
++++ b/rust/p2_stages/tests/json_escape.rs
+@@ -0,0 +1,14 @@
++use babeldoc_p2_stages::translation::python_semantics::{json_loads, PythonJsonValue};
++
++#[test]
++fn rejects_an_escape_before_a_multibyte_character_without_panicking() {
++    assert!(json_loads(r#"[{"id":0,"output":"\“中文”"}]"#).is_err());
++    assert!(json_loads(r#"[{"id":0,"output":"\q"}]"#).is_err());
++}
++
++#[test]
++fn accepts_multibyte_characters_and_valid_escapes() {
++    assert_eq!(
++        json_loads(r#""“中文”\n""#).unwrap(), PythonJsonValue::String("“中文”\n".into()),
++    );
++}

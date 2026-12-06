@@ -3,7 +3,7 @@
 (() => {
   'use strict'
 
-  const MAX_BYTES = 30 * 1024 * 1024
+  const MAX_BYTES = 50 * 1024 * 1024
   const LANGUAGES = [
     { label: '自动检测', value: 'auto' },
     { label: '中文（简体）', value: 'zh' },
@@ -178,7 +178,7 @@
     $('form-error').textContent = ''
     if (next) {
       if (!/\.pdf$/i.test(next.name)) return void ($('form-error').textContent = '请选择 PDF 文件')
-      if (next.size > MAX_BYTES) return void ($('form-error').textContent = '文件超过 30 MB 限制（' + formatSize(next.size) + '）')
+      if (next.size > MAX_BYTES) return void ($('form-error').textContent = '文件超过 50 MB 限制（' + formatSize(next.size) + '）')
       if (next.size === 0) return void ($('form-error').textContent = '文件为空')
     }
     file = next

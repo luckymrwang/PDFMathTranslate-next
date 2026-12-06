@@ -39,4 +39,4 @@ docker run -d --name pdf2zh-web --init --restart unless-stopped -p 8080:8080 \
 - 译文存放在容器 `/tmp`，容器重启后清除；翻译记录只存浏览器本地。
 - 登录后在网页中填写 OpenAI 兼容服务的 Base URL、模型名称和 API Key。配置保存在服务端，接口不会返回已保存的密钥。
 - 示例密码适合临时使用；HTTP 访问不会加密登录密码或 API Key，建议修改密码并在需要时配置 HTTPS。
-- 单文件上限 30 MB。
+- 单文件上限 50 MB。

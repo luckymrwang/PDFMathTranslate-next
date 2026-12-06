@@ -4,6 +4,27 @@
 # The root .dockerignore applies: .env (any level), .git, docs, tmp,
 # pdf2zh_files etc. never enter the context.
 
+########## Build the patched BabelDOC wheel ##########
+FROM rust:1.95.0-bookworm AS rust-toolchain
+FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim AS babeldoc-wheel
+COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
+COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
+ENV CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN apt-get update && apt-get install --no-install-recommends -y \
+        build-essential patch patchelf zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+ADD --checksum=sha256:05a27d19e0b02e6afb4ca2946fa6fe7b431658d534628de33afd10d93d888b34 \
+    https://files.pythonhosted.org/packages/9c/47/e8f94cbc6703b801f4c43d33322e2fff81ac11f00427f5169d8a6f136a49/babeldoc-0.7.1.tar.gz /tmp/babeldoc.tar.gz
+COPY deploy/babeldoc-0.7.1-json-escape.patch /tmp/babeldoc.patch
+RUN mkdir /babeldoc && tar -xzf /tmp/babeldoc.tar.gz -C /babeldoc --strip-components=1 \
+    && patch -d /babeldoc -p1 < /tmp/babeldoc.patch
+WORKDIR /babeldoc
+RUN cargo test --locked --manifest-path rust/Cargo.toml -p babeldoc-p2-stages --test json_escape \
+    && uvx --from maturin==1.15.0 maturin build --release --locked \
+        --interpreter /usr/local/bin/python3.13 --out /wheels
+
 ########## Stage 1: build the virtualenv ##########
 FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim AS build
 WORKDIR /src
@@ -20,13 +41,11 @@ RUN uv venv /opt/venv \
 COPY pdf2zh_next ./pdf2zh_next
 RUN uv pip install --python /opt/venv --no-deps .
 
-# Refresh babeldoc/pymupdf, mirroring the root Dockerfile but with a build
-# ARG instead of the random.org ADD (unreachable from CN networks, and its
-# timeout would fail the whole build). compose passes CACHEBUST per deploy.
-# Keep these ranges in sync with pyproject.toml.
+# Install the patched BabelDOC wheel after refreshing PyMuPDF.
 ARG CACHEBUST=1
-RUN uv pip install --python /opt/venv --compile-bytecode -U \
-        "babeldoc>=0.7.1,<0.8" "pymupdf>=1.26.7,<2"
+RUN uv pip install --python /opt/venv --compile-bytecode -U "pymupdf>=1.26.7,<2"
+RUN --mount=type=bind,from=babeldoc-wheel,source=/wheels,target=/wheels \
+    uv pip install --python /opt/venv --compile-bytecode --no-deps --reinstall /wheels/*.whl
 
 ########## Stage 2: minimal runtime ##########
 FROM python:3.13-slim-bookworm

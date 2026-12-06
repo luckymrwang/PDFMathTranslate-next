@@ -519,14 +519,30 @@ def _page_text_verdict(page: Any, scratch: Any) -> bool | None:
     return changed >= before.size * _TEXT_PIXEL_SHARE
 
 
+def _is_unreadable_char(char: str) -> bool:
+    """Control, replacement and private-use codes: what a font without a Unicode map yields."""
+    code = ord(char)
+    return code < 32 or 0x7F <= code < 0xA0 or code == 0xFFFD or 0xE000 <= code <= 0xF8FF
+
+
 def _visible_text_chars(page: Any) -> int:
-    """Non-blank characters on the page, leaving out transparent and invisible text."""
-    count = 0
+    """Readable non-blank characters, leaving out invisible text and garbled font codes.
+
+    Fonts without a ToUnicode map extract as control characters. BabelDOC aborts
+    such a document ("too many CID chars") and OCR is the only way to read it, so a
+    page whose text is mostly unreadable counts as having none.
+    """
+    total = unreadable = 0
     for span in page.get_texttrace():
         if span.get("opacity", 1) <= 0 or span.get("type") == 3:
             continue
-        count += sum(1 for char in span.get("chars", ()) if not chr(char[0]).isspace())
-    return count
+        for char in span.get("chars", ()):
+            text = chr(char[0])
+            if text.isspace():
+                continue
+            total += 1
+            unreadable += _is_unreadable_char(text)
+    return 0 if unreadable * 2 > total else total - unreadable
 
 
 # Mirrors babeldoc.format.pdf.high_level.check_metadata, which refuses its own output.
