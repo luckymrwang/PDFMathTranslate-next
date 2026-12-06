@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const maxPDFBytes = 30 << 20
+const maxPDFBytes = 50 << 20
 
 // oversizeKeepDays is how long rejected uploads stay queryable for the daily report.
 const oversizeKeepDays = 30

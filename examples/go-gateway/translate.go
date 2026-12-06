@@ -94,7 +94,7 @@ func (s *Server) handleTranslateSubmit(w http.ResponseWriter, r *http.Request) {
 		if isBodyTooLarge(err) {
 			s.logOversize(r, "upload", r.ContentLength)
 		}
-		writeError(w, http.StatusBadRequest, "invalid or oversized upload (max PDF 30 MB)")
+		writeError(w, http.StatusBadRequest, "invalid or oversized upload (max PDF 50 MB)")
 		return
 	}
 	defer r.MultipartForm.RemoveAll()
@@ -108,7 +108,7 @@ func (s *Server) handleTranslateSubmit(w http.ResponseWriter, r *http.Request) {
 		s.logOversize(r, "upload", header.Size)
 	}
 	if header.Size > maxPDFBytes || !strings.EqualFold(filepath.Ext(header.Filename), ".pdf") {
-		writeError(w, http.StatusBadRequest, "PDF must be at most 30 MB")
+		writeError(w, http.StatusBadRequest, "PDF must be at most 50 MB")
 		return
 	}
 	magic := make([]byte, 5)

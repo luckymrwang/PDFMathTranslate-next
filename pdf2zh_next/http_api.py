@@ -591,8 +591,8 @@ async def inspect_pdf(file: UploadFile, data: str = Form(default="{}")) -> dict[
         size = 0
         while chunk := await file.read(UPLOAD_CHUNK_SIZE):
             size += len(chunk)
-            if size > 30 * 1024 * 1024:
-                raise HTTPException(status_code=413, detail="PDF exceeds 30 MB")
+            if size > 50 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="PDF exceeds 50 MB")
             tmp.write(chunk)
         tmp.flush()
 

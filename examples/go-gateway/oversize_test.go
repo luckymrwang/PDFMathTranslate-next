@@ -24,11 +24,11 @@ func TestHandleOversizeLogsOnlyOversizedSizes(t *testing.T) {
 		srv.handleOversize(rec, req)
 		return rec.Code
 	}
-	if code := call(`{"size": 41943040}`); code != http.StatusNoContent {
+	if code := call(`{"size": 62914560}`); code != http.StatusNoContent {
 		t.Fatalf("oversize report status = %d", code)
 	}
 	out := buf.String()
-	if !strings.Contains(out, "oversize_pdf source=client size_mb=40.0 user=") || strings.Contains(out, "openid-1") {
+	if !strings.Contains(out, "oversize_pdf source=client size_mb=60.0 user=") || strings.Contains(out, "openid-1") {
 		t.Fatalf("unexpected log line: %q", out)
 	}
 	if code := call(`{"size": 1000}`); code != http.StatusBadRequest {
@@ -49,11 +49,11 @@ func TestDailyReportListsYesterdaysRejectedUploads(t *testing.T) {
 		}
 	}
 	yesterday := time.Date(2026, 12, 3, 15, 0, 0, 0, reportZone)
-	add(yesterday, 41<<20, "aaaa1111")
-	add(yesterday, 35<<20, "aaaa1111")
-	add(yesterday.AddDate(0, 0, -1), 60<<20, "bbbb2222") // the day before: not listed
+	add(yesterday, 61<<20, "aaaa1111")
+	add(yesterday, 55<<20, "aaaa1111")
+	add(yesterday.AddDate(0, 0, -1), 80<<20, "bbbb2222") // the day before: not listed
 	_, body := s.dailyReport(now)
-	if !strings.Contains(body, "超过 30 MB 被拒（昨日）：2 次｜1 位用户") || !strings.Contains(body, "41.0 MB") || strings.Contains(body, "60.0 MB") {
+	if !strings.Contains(body, "超过 50 MB 被拒（昨日）：2 次｜1 位用户") || !strings.Contains(body, "61.0 MB") || strings.Contains(body, "80.0 MB") {
 		t.Fatalf("report body = %q", body)
 	}
 	quiet := time.Date(2026, 12, 20, 9, 0, 0, 0, reportZone)

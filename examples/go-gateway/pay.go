@@ -213,7 +213,7 @@ func (s *Server) handlePayOrder(w http.ResponseWriter, r *http.Request) {
 		if isBodyTooLarge(err) {
 			s.logOversize(r, "upload", r.ContentLength)
 		}
-		writeError(w, 400, "PDF 最大 30 MB")
+		writeError(w, 400, "PDF 最大 50 MB")
 		return
 	}
 	defer r.MultipartForm.RemoveAll()
@@ -227,7 +227,7 @@ func (s *Server) handlePayOrder(w http.ResponseWriter, r *http.Request) {
 		s.logOversize(r, "upload", header.Size)
 	}
 	if header.Size <= 0 || header.Size > maxPDFBytes || !strings.EqualFold(filepath.Ext(header.Filename), ".pdf") {
-		writeError(w, 400, "请选择不超过 30 MB 的 PDF")
+		writeError(w, 400, "请选择不超过 50 MB 的 PDF")
 		return
 	}
 	var data struct {
