@@ -136,6 +136,8 @@ class TaskState:
     history: list[dict[str, Any]] = field(default_factory=list)
     subscribers: set[asyncio.Queue] = field(default_factory=set)
     worker: asyncio.Task | None = None
+    # The scan verdict flagged the PDF: it goes to the scan worker, not to BabelDOC.
+    scanned: bool = False
 
     def publish(self, event: dict[str, Any]) -> None:
         """Record an event and fan it out to all live SSE subscribers.
@@ -302,6 +304,16 @@ def _serialize_event(event: dict[str, Any], task: TaskState) -> dict[str, Any]:
 
 async def _run_translation(task: TaskState, settings: SettingsModel) -> None:
     """Drive do_translate_async_stream and publish serialized events."""
+    if task.scanned:
+        # BabelDOC 0.8 translates some scans itself (an OCR layer under the page image),
+        # so its own check can no longer be trusted to hand them to the scan worker.
+        task.publish(_serialize_event({
+            "type": "error",
+            "error": "scanned PDF",
+            "error_type": "ScannedPDFDetectedError",
+        }, task))
+        task.finish_stream()
+        return
     sem = _get_semaphore()
     async with sem:
         # Holding a slot means running, even before the first progress event arrives.
@@ -415,14 +427,14 @@ async def _create_translation(
         shutil.rmtree(task_dir, ignore_errors=True)
         raise HTTPException(status_code=422, detail=f"invalid settings: {e}") from e
 
-    # BabelDOC's scan check rejects sparse-text pages; trust the verdict the quote used.
+    # BabelDOC's own scan check is skipped; the verdict the quote used decides.
     try:
         scanned = await asyncio.to_thread(_is_scanned_pdf, input_path)
     except Exception:  # noqa: BLE001 - unreadable files are reported by the translation itself
         scanned = True
-    settings.pdf.skip_scanned_detection = not scanned
+    settings.pdf.skip_scanned_detection = True
 
-    task = TaskState(task_id=task_id, input_path=input_path, output_dir=output_dir)
+    task = TaskState(task_id=task_id, input_path=input_path, output_dir=output_dir, scanned=scanned)
     _tasks[task_id] = task
     task.worker = asyncio.create_task(_run_translation(task, settings))
 

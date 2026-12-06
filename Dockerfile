@@ -29,7 +29,7 @@ COPY . .
 ADD "https://www.random.org/cgi-bin/randbyte?nbytes=10&format=h" skipcache
 
 # Keep these ranges in sync with pyproject.toml.
-RUN uv pip install --system --no-cache . && uv pip install --system --no-cache --compile-bytecode -U "babeldoc>=0.7.1,<0.8" "pymupdf>=1.26.7,<2" && babeldoc --version && babeldoc --warmup
+RUN uv pip install --system --no-cache . && uv pip install --system --no-cache --compile-bytecode -U "babeldoc>=0.8.1,<0.9" "pymupdf>=1.26.7,<2" && babeldoc --version && babeldoc --warmup
 RUN pdf2zh --version
 # Default: Gradio WebUI. For the translation HTTP API service, override at runtime:
 #   docker run -p 11008:11008 <image> pdf2zh --api

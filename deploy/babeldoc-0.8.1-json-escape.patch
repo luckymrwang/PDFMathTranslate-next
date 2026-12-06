@@ -1,6 +1,6 @@
---- a/rust/p2_stages/src/translation/python_semantics.rs
-+++ b/rust/p2_stages/src/translation/python_semantics.rs
-@@ -437,6 +437,9 @@
+--- a/rust/pipeline_stages/src/translation/python_semantics.rs
++++ b/rust/pipeline_stages/src/translation/python_semantics.rs
+@@ -494,6 +494,9 @@
          while self.offset < bytes.len() {
              let byte = bytes[self.offset];
              if escaped {
@@ -11,9 +11,9 @@
                  self.offset += 1;
                  continue;
 --- /dev/null
-+++ b/rust/p2_stages/tests/json_escape.rs
++++ b/rust/pipeline_stages/tests/json_escape.rs
 @@ -0,0 +1,14 @@
-+use babeldoc_p2_stages::translation::python_semantics::{json_loads, PythonJsonValue};
++use babeldoc_pipeline_stages::translation::python_semantics::{json_loads, PythonJsonValue};
 +
 +#[test]
 +fn rejects_an_escape_before_a_multibyte_character_without_panicking() {

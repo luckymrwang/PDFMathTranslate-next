@@ -9,6 +9,8 @@ import httpx
 import pymupdf
 from pdf2zh_next import http_api as api
 
+REAL_RUN = api._run_translation
+
 
 class PaidPDFAPITest(unittest.IsolatedAsyncioTestCase):
     def test_health_reports_whether_azure_has_fallen_back(self):
@@ -154,17 +156,28 @@ class PaidPDFAPITest(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertFalse((await self._inspect(name, content))["scanned"], name)
 
-    async def test_translation_skips_babeldoc_scan_check_only_for_text_pdfs(self):
+    async def test_translation_never_runs_babeldoc_on_flagged_scans(self):
         text = "Choose fresh beef and mutton from licensed sellers."
-        for content, skip in ((self._scan_pdf(3, text), True), (self._scan_pdf(3), False)):
+        for content, scanned in ((self._scan_pdf(3, text), False), (self._scan_pdf(3), True)):
             self.runner.reset_mock()
             result = await self.client.post(
                 "/v1/translate", files={"file": ("document.pdf", content, "application/pdf")}
             )
             self.assertEqual(result.status_code, 200)
             await asyncio.sleep(0)
-            settings = self.runner.call_args.args[1]
-            self.assertIs(settings.pdf.skip_scanned_detection, skip)
+            task, settings = self.runner.call_args.args
+            self.assertIs(task.scanned, scanned)
+            self.assertIs(settings.pdf.skip_scanned_detection, True)
+
+    async def test_flagged_scan_fails_as_scanned_without_running_babeldoc(self):
+        task = api.TaskState(
+            task_id="a" * 32, input_path=Path("x.pdf"), output_dir=Path("out"), scanned=True
+        )
+        with patch.object(api, "do_translate_async_stream") as babeldoc:
+            await REAL_RUN(task, None)
+        babeldoc.assert_not_called()
+        self.assertEqual(task.error_type, api.SCANNED_PDF)
+        self.assertTrue(task.done)
 
     async def test_quote_rejects_unavailable_engine(self):
         with patch("pdf2zh_next.translator.get_translator", side_effect=RuntimeError("private credential error")) as check:
