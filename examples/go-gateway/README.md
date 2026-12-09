@@ -193,14 +193,14 @@ wx.uploadFile({
 积分服务始终启用并使用 SQLite 持久化；现金支付由 `VIRTUALPAY_ENABLED` 单独控制。
 `POST /api/login` 接收 `code` 和可选的 `ref`，微信校验成功后的首次持久化登录绑定邀请。
 新用户首次登录获 100 积分。通过有效邀请码注册时，邀请人另获 100 积分。邀请人每天最多因 2 位新用户获奖，累计最多 10 位；超出后不记录该邀请关系（新用户的注册奖励照发，邀请人不获积分）。两类奖励均独立于日常积分上限。
-手动 `POST /pay/points/claim` 每天领取一次，每次最多 10 积分。`POST /pay/points/ad` 在用户看完激励视频后发放最多 10 积分，每人每天最多 5 次。
-每日领取和广告积分共享北京时间自然日 100 积分获取上限及 100 积分余额上限。历史余额及退款保留，余额已满或达到每日上限时，领取不消耗机会。领取响应的 `awarded` 是实际发放数。
-微信激励视频没有服务端回调，接口只能靠每日次数防刷。响应字段同领取接口。
+没有每日登录领取；`POST /pay/points/ad` 在用户看完激励视频后发放最多 10 积分，每人每天最多 5 次。
+广告积分和邀请奖励共享北京时间自然日 100 积分获取上限及 100 积分余额上限。历史余额及退款保留，余额已满或达到每日上限时，观看不消耗机会。响应的 `awarded` 是实际发放数。
+微信激励视频没有服务端回调，接口只能靠每日次数防刷。响应字段同 `GET /pay/referral`。
 
 `GET /pay/referral` 和 `GET /pay/config` 返回 `points_balance`（总可用积分）、`bonus_points_balance`（奖励积分）、`points_balance_limit`（日常积分余额上限）、`daily_earned`、
-`daily_limit`、`daily_claimed`、`daily_reward`、`reward_points`、`points_per_page`、
+`daily_limit`、`reward_points`、`points_per_page`、
 `engine_points_per_page`、`points_enabled`、`ad_reward`、`ad_limit`、`ad_views`；前者另有 `code`/`invited`，后者的 `enabled` 只代表现金支付。
-这些路由及领取接口均需 Bearer 鉴权。
+这些路由均需 Bearer 鉴权。
 
 仅 Bing 和 DeepSeek-V4.1-Flash 支持积分抵扣，Bing 10 积分、DeepSeek 20 积分抵扣 1 整页；积分不足的剩余页按引擎原价
 付费（Bing 0.1 元/页，DeepSeek 0.2 元/页），不足整页所需积分的部分保留。

@@ -220,11 +220,8 @@ const pointsReward = 100
 const inviteDailyLimit = 2
 const inviteTotalLimit = 10
 
-// dailyClaimReward is the free daily claim; invitations keep pointsReward.
-const dailyClaimReward = 10
-
-// Rewarded video ads add points on top of the daily claim and share its daily
-// and balance caps. WeChat offers no server-side proof that an ad was watched,
+// Rewarded video ads and invitations are the ways to earn points; they share a
+// daily cap and the balance cap. WeChat offers no server-side proof that an ad was watched,
 // so the per-day count is the only limit a scripted client cannot bypass.
 const adPointsReward = 10
 const adDailyLimit = 5
@@ -354,19 +351,6 @@ func (s *ReferralStore) login(owner, ref string, now time.Time) error {
 	}
 	return tx.Commit()
 }
-func (s *ReferralStore) claim(owner string, now time.Time) (int, error) {
-	tx, err := beginDatabaseTx(s.db)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	day := pointsDay(now)
-	awarded, err := earnPointsTx(tx, owner, "daily:"+owner+":"+day, day, "daily", dailyClaimReward)
-	if err != nil {
-		return 0, err
-	}
-	return awarded, tx.Commit()
-}
 func adViewsTx(tx *databaseTx, owner, day string) (int, error) {
 	var views int
 	err := tx.QueryRow("SELECT count(*) FROM points_ledger WHERE openid=? AND day=? AND kind='ad'", owner, day).Scan(&views)
@@ -414,31 +398,7 @@ func (s *ReferralStore) wallet(owner string, now time.Time) (map[string]any, err
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ad_reward": adPointsReward, "ad_limit": adDailyLimit, "ad_views": adViews, "points_balance": user.Credit, "bonus_points_balance": bonus, "points_balance_limit": pointsBalanceLimit, "daily_earned": earned, "daily_limit": dailyPointsLimit, "daily_claimed": claimed != 0, "daily_reward": dailyClaimReward, "reward_points": pointsReward, "points_per_page": pointsPerPage, "engine_points_per_page": enginePointsPerPage, "points_enabled": true}, tx.Commit()
-}
-func (s *Server) handlePointsClaim(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, 405, "method not allowed")
-		return
-	}
-	if !s.ordersEnabled() {
-		writeError(w, 503, "积分暂未开放")
-		return
-	}
-	owner, _ := r.Context().Value(ctxKeyOpenID).(string)
-	now := time.Now()
-	awarded, err := s.pay.referrals.claim(owner, now)
-	if err != nil {
-		writeError(w, 500, "积分领取失败")
-		return
-	}
-	wallet, err := s.pay.referrals.wallet(owner, now)
-	if err != nil {
-		writeError(w, 500, "积分信息暂不可用")
-		return
-	}
-	wallet["awarded"] = awarded
-	writeJSON(w, 200, wallet)
+	return map[string]any{"ad_reward": adPointsReward, "ad_limit": adDailyLimit, "ad_views": adViews, "points_balance": user.Credit, "bonus_points_balance": bonus, "points_balance_limit": pointsBalanceLimit, "daily_earned": earned, "daily_limit": dailyPointsLimit, "reward_points": pointsReward, "points_per_page": pointsPerPage, "engine_points_per_page": enginePointsPerPage, "points_enabled": true}, tx.Commit()
 }
 func (s *Server) handlePointsAd(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {

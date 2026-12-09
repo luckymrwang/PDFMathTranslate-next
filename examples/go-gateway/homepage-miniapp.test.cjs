@@ -19,7 +19,6 @@ async function run() {
   const api = {
     getPayConfig: async () => config,
     getReferral: async () => ({ code: 'MINE2345', reward_points: 100, points_balance: config.points_balance || 0 }),
-    claimPoints: async () => { config.points_balance = 100; return { points_balance: 100, daily_claimed: true, daily_earned: 100, awarded: 100 } },
     createPreparedOrder: async (token, data) => {
       created.push({ token, data })
       if (data.trial) return { order: { id: 'trial-1', engine: 'Bing', pages: 3 } }
@@ -140,21 +139,9 @@ async function run() {
   assert.equal(home.quoteValues(12, 'Bing').trialCreditPages, 0)
   assert.equal(home.quoteValues(12, 'Bing').paymentTotal, '1.20')
 
-  // Claims and quote updates must not overwrite wallet balances.
-  let claimCalls = 0
-  const claim = api.claimPoints
-  api.claimPoints = async () => { claimCalls++; return claim() }
-  let resolveOldWallet
-  const getReferral = api.getReferral
-  api.getReferral = () => new Promise(resolve => { resolveOldWallet = resolve })
-  const oldWalletRead = home.loadWallet()
-  await Promise.all([home.claimDailyPoints(), home.claimDailyPoints()])
-  resolveOldWallet({ points_balance: 0, daily_claimed: false })
-  await oldWalletRead
-  api.getReferral = getReferral
-  assert.equal(claimCalls, 1, 'Double taps only send one daily claim')
+  // Quote updates must not overwrite wallet balances.
+  home.applyWallet({ points_balance: 100 })
   assert.equal(home.data.pointsBalance, 100)
-  assert.equal(home.data.dailyClaimed, true)
   home.setData(home.quoteValues(12, 'Bing'))
   home.setData(home.quoteValues(12, 'Bing'))
   assert.equal(home.data.pointsBalance, 100)
@@ -190,16 +177,6 @@ async function run() {
   home.applyWallet({ points_balance: 100 })
   assert.equal(home.data.paymentTotal, '0.00', 'Wallet refresh updates an open uncreated quote')
   home.applyWallet({ points_balance: 0 })
-  // The home card's daily total adds every rewarded video, but only where videos can play.
-  const savedAd = home.videoAd
-  home.videoAd = null
-  home.applyWallet({ points_balance: 0, daily_reward: 20, ad_reward: 20, ad_limit: 5, daily_limit: 300 })
-  assert.equal(home.data.dailyMax, 20, 'No video ad: only the daily claim')
-  home.videoAd = { show() {} }
-  home.applyWallet({ points_balance: 0, daily_reward: 20, ad_reward: 20, ad_limit: 5, daily_limit: 300 })
-  assert.equal(home.data.dailyMax, 120, '20 + 5 videos x 20')
-  home.videoAd = savedAd
-
   // Upgrade sheet: credit the trial pages, switch engines, and send the trial to the gateway.
   Object.assign(home.data, { engines: ['DeepSeek-V4.1-Flash', 'GPT-5.6', 'GPT-6'], engine: 'GPT-6', mode: 'enhanced', pageCount: 12, sourceIndex: 2, targetIndex: 0 })
   home.availableEngines = new Set(['Bing', 'DeepSeek-V4.1-Flash', 'GPT-5.6', 'GPT-6'])

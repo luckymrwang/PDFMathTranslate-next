@@ -226,33 +226,27 @@ func TestPointsLoginDailyCapAndChinaDay(t *testing.T) {
 	if s.pay.referrals.credit("host") != 100+inviteDailyLimit*pointsReward {
 		t.Fatal("bonuses should bypass the balance cap but stop at the daily invite limit")
 	}
-	if n, err := s.pay.referrals.claim("host", now); n != dailyClaimReward || err != nil {
-		t.Fatal(n, err)
-	}
-	if n, err := s.pay.referrals.claim("friend", now); n != dailyClaimReward || err != nil {
-		t.Fatal(n, err)
-	}
-	if n, err := s.pay.referrals.claim("friend", now); n != 0 || err != nil {
+	if n, err := s.pay.referrals.claimAd("host", now); n != adPointsReward || err != nil {
 		t.Fatal(n, err)
 	}
 	tomorrow := now.Add(2 * time.Minute)
 	if _, err := s.pay.referrals.reserve("host", 100); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := s.pay.referrals.claim("host", tomorrow); n != dailyClaimReward || err != nil {
+	if n, err := s.pay.referrals.claimAd("host", tomorrow); n != adPointsReward || err != nil {
 		t.Fatal(n, err)
 	}
 	if err := s.pay.referrals.login("friend0", inviter.Code, tomorrow); err != nil {
 		t.Fatal(err)
 	}
-	if s.pay.referrals.credit("host") != 100+inviteDailyLimit*pointsReward+dailyClaimReward-100+dailyClaimReward {
+	if s.pay.referrals.credit("host") != 100+inviteDailyLimit*pointsReward+adPointsReward-100+adPointsReward {
 		t.Fatal("capped event replayed tomorrow")
 	}
 	if s.pay.referrals.credit("friend9") != 100 {
 		t.Fatal("host cap incorrectly capped friend")
 	}
 	wallet, err := s.pay.referrals.wallet("host", tomorrow)
-	if err != nil || wallet["daily_earned"] != dailyClaimReward || wallet["daily_claimed"] != true {
+	if err != nil || wallet["daily_earned"] != adPointsReward {
 		t.Fatal(wallet, err)
 	}
 }
@@ -468,16 +462,16 @@ func TestPointsBalanceCapAndFullClaimRetry(t *testing.T) {
 	if err := r.restore("owner", 380); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := r.claim("owner", now); err != nil || n != 0 || r.credit("owner") != 380 {
+	if n, err := r.claimAd("owner", now); err != nil || n != 0 || r.credit("owner") != 380 {
 		t.Fatalf("existing balance: %d %v", n, err)
 	}
 	if _, err := r.reserve("owner", 290); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := r.claim("owner", now); err != nil || n != 10 || r.credit("owner") != pointsBalanceLimit {
+	if n, err := r.claimAd("owner", now); err != nil || n != 10 || r.credit("owner") != pointsBalanceLimit {
 		t.Fatalf("partial claim: %d %v", n, err)
 	}
-	if n, err := r.claim("owner", now); err != nil || n != 0 {
+	if n, err := r.claimAd("owner", now); err != nil || n != 0 {
 		t.Fatalf("duplicate claim: %d %v", n, err)
 	}
 	host, err := r.view("owner")
@@ -509,9 +503,6 @@ func TestAdPointsDailyViewsAndCaps(t *testing.T) {
 	s := testPayServer(t)
 	r := s.pay.referrals
 	now := time.Now()
-	if n, err := r.claim("viewer", now); err != nil || n != dailyClaimReward {
-		t.Fatalf("daily claim: %d %v", n, err)
-	}
 	for i := 0; i < adDailyLimit; i++ {
 		if n, err := r.claimAd("viewer", now); err != nil || n != adPointsReward {
 			t.Fatalf("ad view %d: %d %v", i, n, err)
@@ -521,7 +512,7 @@ func TestAdPointsDailyViewsAndCaps(t *testing.T) {
 		t.Fatalf("view over daily limit: %d %v", n, err)
 	}
 	wallet, err := r.wallet("viewer", now)
-	if err != nil || wallet["ad_views"] != adDailyLimit || wallet["daily_earned"] != dailyClaimReward+adDailyLimit*adPointsReward || wallet["daily_claimed"] != true {
+	if err != nil || wallet["ad_views"] != adDailyLimit || wallet["daily_earned"] != adDailyLimit*adPointsReward {
 		t.Fatal(wallet, err)
 	}
 	if n, err := r.claimAd("viewer", now.Add(24*time.Hour)); err != nil || n != adPointsReward {
