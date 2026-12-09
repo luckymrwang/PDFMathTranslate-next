@@ -78,8 +78,8 @@ func pointsReportText(orders []PayOrder, day time.Time) (string, []string) {
 			userPages += o.CreditPages
 		}
 		id := sha256.Sum256([]byte(owner))
-		// The stored report can be opened from a message link, so the openid in
-		// the R2 path is replaced by the same short hash shown above.
+		// The user header keeps the short hash, but the object path is the real R2
+		// key so the folder can be found in the bucket as printed.
 		short := fmt.Sprintf("%x", id[:4])
 		details = append(details, fmt.Sprintf("用户 %s：%d 单，%d 页", short, len(userOrders), userPages))
 		for _, o := range userOrders {
@@ -89,7 +89,6 @@ func pointsReportText(orders []PayOrder, day time.Time) (string, []string) {
 				if key == "" {
 					continue
 				}
-				key = strings.ReplaceAll(key, owner, short)
 				if dir := path.Dir(key); folder == "" || folder == dir {
 					folder = dir
 					objects = append(objects, pointsReportField(path.Base(key)))
