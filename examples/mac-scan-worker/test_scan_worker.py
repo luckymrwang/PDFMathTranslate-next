@@ -935,6 +935,55 @@ class FirstJsonObjectTest(unittest.TestCase):
             parse('{"groups": [')
 
 
+class GutterSplitTest(unittest.TestCase):
+    """Apple OCR joins the first lines of two narrow-gutter columns into one wide line."""
+
+    @staticmethod
+    def line(x0, x1, y, text):
+        rect = scan_pipeline.pymupdf.Rect(x0, y, x1, y + 10)
+        words = [(w, scan_pipeline.pymupdf.Rect(rect.x0 + i * 20, y, rect.x0 + i * 20 + 15, y + 10))
+                 for i, w in enumerate(text.split())]
+        return {"bbox": rect, "text": text, "words": words}
+
+    def page(self):
+        lines = [self.line(40, 237, 100 + 12 * n, "aaa bbb ccc dddd eeee ffff gggg hhh iii jjj") for n in range(6)]
+        lines += [self.line(246, 440, 100 + 12 * n, "aaa bbb ccc dddd eeee ffff gggg hhh iii jjj") for n in range(6)]
+        return lines
+
+    def test_merged_first_line_is_cut_at_the_gutter(self):
+        merged = self.line(40, 440, 60, "l1 l2 l3 l4 l5 l6 l7 l8 l9 l10")
+        merged["words"] = [(f"l{i}", scan_pipeline.pymupdf.Rect(40 + i * 20, 60, 55 + i * 20, 70)) for i in range(1, 6)] + [
+            (f"r{i}", scan_pipeline.pymupdf.Rect(246 + i * 20, 60, 261 + i * 20, 70)) for i in range(5)]
+        merged["text"] = " ".join(w for w, _ in merged["words"])
+        out = scan_pipeline._split_at_gutter(self.page() + [merged])
+        self.assertEqual(len(out), 14)
+        left, right = out[-2], out[-1]
+        self.assertEqual(left["text"], "l1 l2 l3 l4 l5")
+        self.assertEqual(right["text"], "r0 r1 r2 r3 r4")
+        self.assertLess(left["bbox"].x1, 237 + 1)
+        self.assertGreaterEqual(right["bbox"].x0, 246)
+
+    def test_pieces_of_one_line_on_the_same_side_are_rejoined(self):
+        left = [self.line(40, 237, 100 + 12 * n, "aaa bbb ccc dddd eeee ffff gggg hhh iii jjj") for n in range(6)]
+        right = [self.line(246, 440, 100 + 12 * n, "aaa bbb ccc dddd eeee ffff gggg hhh iii jjj") for n in range(6)]
+        head = self.line(40, 180, 200, "dimension is a major problem.")
+        tail = self.line(190, 230, 200, "Is noun")
+        out = scan_pipeline._join_row_fragments([*left, *right, head, tail], 241)
+        self.assertEqual(len(out), 13)
+        self.assertEqual(out[-1]["text"], "dimension is a major problem. Is noun")
+        self.assertEqual(len(scan_pipeline._join_row_fragments([*left, *right], 241)), 12)
+
+    def test_pieces_across_the_gutter_stay_apart(self):
+        left = [self.line(40, 237, 100 + 12 * n, "aaa bbb ccc dddd eeee ffff gggg hhh iii jjj") for n in range(8)]
+        right = [self.line(246, 440, 100 + 12 * n, "aaa bbb ccc dddd eeee ffff gggg hhh iii jjj") for n in range(8)]
+        self.assertEqual(len(scan_pipeline._join_row_fragments([*left, *right], 241)), 16)
+
+    def test_single_column_page_is_left_alone(self):
+        lines = [self.line(40, 440, 100 + 12 * n, "aaa bbb ccc dddd eeee") for n in range(10)]
+        self.assertIsNone(scan_pipeline._gutter(lines))
+        self.assertEqual(scan_pipeline._split_at_gutter(lines), lines)
+
+
 class NormalizeTechnicalTest(unittest.TestCase):
     """OCR misreads that change a drawing's part sizes and standard numbers."""
 

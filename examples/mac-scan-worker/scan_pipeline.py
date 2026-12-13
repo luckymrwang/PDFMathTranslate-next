@@ -496,6 +496,103 @@ def _fix_acronyms(lines: list[dict], backup_lines: list[dict]):
         line["text"] = _ACRONYM.sub(fix, line["text"])
 
 
+def _gutter(lines: list[dict]) -> float | None:
+    """x of the gutter between two text columns, when the page's lines show one.
+
+    It is the x where line pairs side by side on the same baseline meet, and at least
+    three pairs must agree, so a table or a lone caption never makes a gutter.
+    """
+    if len(lines) < 8:
+        return None
+    typical = statistics.median(l["bbox"].height for l in lines)
+    found: list[float] = []
+    for a in lines:
+        for b in lines:
+            ba, bb = a["bbox"], b["bbox"]
+            gap = bb.x0 - ba.x1
+            if (0.4 * typical <= gap <= 4 * typical and ba.width > 8 * typical and bb.width > 8 * typical
+                    and min(ba.y1, bb.y1) - max(ba.y0, bb.y0) >= 0.55 * min(ba.height, bb.height)):
+                found.append((ba.x1 + bb.x0) / 2)
+    if len(found) < 3:
+        return None
+    mid = statistics.median(found)
+    near = [x for x in found if abs(x - mid) <= 0.8 * typical]
+    return statistics.median(near) if len(near) >= 3 else None
+
+
+def _gutter_is_blank(page: pymupdf.Page | None, gutter: float, box: pymupdf.Rect) -> bool:
+    """True when the scan has no ink in a thin strip at the gutter over this line.
+
+    OCR word boxes are often stretched into the gutter, so the gap between them proves
+    nothing; the image does.
+    """
+    if page is None:
+        return False
+    clip = pymupdf.Rect(gutter - 2, box.y0 + 1, gutter + 2, box.y1 - 1) & page.rect
+    if clip.is_empty:
+        return False
+    pix = page.get_pixmap(dpi=144, clip=clip, colorspace=pymupdf.csGRAY)
+    dark = sum(1 for v in pix.samples if v < 150)
+    return dark <= 0.01 * len(pix.samples)
+
+
+def _split_at_gutter(lines: list[dict], gutter: float | None = None, page: pymupdf.Page | None = None) -> list[dict]:
+    """Cut a line that OCR read straight across the gutter into its left and right column parts.
+
+    Apple OCR joins the two columns' first lines when they share a baseline and the gutter is
+    narrow. The merged line then overlaps the right column's group, and neither can be written.
+    """
+    gutter = gutter if gutter is not None else _gutter(lines)
+    if gutter is None or not lines:
+        return lines
+    typical = statistics.median(l["bbox"].height for l in lines)
+    out = []
+    for line in lines:
+        words = line.get("words") or []
+        box = line["bbox"]
+        left = [(w, r) for w, r in words if (r.x0 + r.x1) / 2 < gutter]
+        right = [(w, r) for w, r in words if (r.x0 + r.x1) / 2 >= gutter]
+        if not (box.x0 < gutter < box.x1 and left and right
+                and (min(r.x0 for _, r in right) - max(r.x1 for _, r in left) >= 0.4 * typical
+                     or _gutter_is_blank(page, gutter, box))):
+            out.append(line)
+            continue
+        for part in (left, right):
+            out.append({**line, "words": part, "text": " ".join(w for w, _ in part),
+                        "bbox": pymupdf.Rect(min(r.x0 for _, r in part), box.y0, max(r.x1 for _, r in part), box.y1)})
+    return out
+
+
+def _join_row_fragments(lines: list[dict], gutter: float | None) -> list[dict]:
+    """Rejoin pieces of one text line that OCR cut at a wide word space.
+
+    In justified columns Tesseract reports "dimension is a major problem." and "Is noun"
+    as two lines nine points apart, which looks like a gutter, so a paragraph holding both
+    is rejected as spanning columns and its lines stay in English. A real gutter is known,
+    so pieces on the same side of it are one line again.
+    """
+    if gutter is None or len(lines) < 8:
+        return lines
+    typical = statistics.median(l["bbox"].height for l in lines)
+    ordered = sorted(lines, key=lambda l: (l["bbox"].y0, l["bbox"].x0))
+    out: list[dict] = []
+    for line in ordered:
+        box = line["bbox"]
+        for prev in reversed(out[-6:]):
+            pb = prev["bbox"]
+            gap = box.x0 - pb.x1
+            same_side = (pb.x1 <= gutter + 1) == (box.x1 <= gutter + 1) and not (pb.x0 < gutter < box.x1)
+            if (same_side and -0.5 * typical <= gap <= 2 * typical and not prev.get("cell") and not line.get("cell")
+                    and min(pb.y1, box.y1) - max(pb.y0, box.y0) >= 0.6 * min(pb.height, box.height)):
+                prev["bbox"] = pymupdf.Rect(pb) | box
+                prev["text"] = f"{prev['text']} {line['text']}"
+                prev["words"] = [*prev.get("words", []), *line.get("words", [])]
+                break
+        else:
+            out.append(dict(line))
+    return out
+
+
 def ocr_lines(page: pymupdf.Page, backup: pymupdf.Page | None = None) -> list[dict]:
     """Apple OCR lines, plus Tesseract lines where Apple OCR dropped a whole line.
 
@@ -506,11 +603,15 @@ def ocr_lines(page: pymupdf.Page, backup: pymupdf.Page | None = None) -> list[di
     lines = _page_lines(page)
     if not lines:
         lines = _blank_lines(page)  # Apple OCR skipped the page; read from a crop instead
+    backup_lines = _page_lines(backup) if backup is not None else []
+    # A page where Apple OCR read few lines may show no gutter in them but show it in Tesseract's.
+    gutter = _gutter(lines) or _gutter(backup_lines)
+    lines = _split_at_gutter(lines, gutter, page)
     if backup is not None:
         found = [l["bbox"] for l in lines]
         typical = statistics.median(b.height for b in found) if len(found) >= 5 else None
-        backup_lines = _page_lines(backup)
-        cells = [cell for l in backup_lines for cell in _split_cells(l)]
+        cells = [cell for l in _split_at_gutter(backup_lines, gutter, backup)
+                 for cell in _split_cells(l)]
         # A table cell is often one word ("SHELL", "HEAD"), so a cell needs only a real word.
         extra = [_fit_height(l, typical) if typical else l for l in cells
                  if (len(re.findall(r"[^\W\d_]{2,}", l["text"])) >= 2
@@ -520,6 +621,8 @@ def ocr_lines(page: pymupdf.Page, backup: pymupdf.Page | None = None) -> list[di
         _fix_acronyms(lines, backup_lines)
         if extra:
             lines = sorted(lines + extra, key=lambda l: (round(l["bbox"].y0 / 4), l["bbox"].x0))
+            lines = sorted(_join_row_fragments(lines, gutter or _gutter(lines)),
+                           key=lambda l: (round(l["bbox"].y0 / 4), l["bbox"].x0))
     for line in lines:
         line["text"] = normalize_technical(line["text"])
     return lines
@@ -751,6 +854,20 @@ def translate_page(job: Job, client, upright_path: Path, ocr_path: Path, index: 
                 ORPHAN_PROMPT + (REGROUP_HINT if dropped else ""))
             _merge_orphans(lines, groups, taken, orphans, extra)
         result = {"groups": groups, "keep": keep}
+        # The model sometimes skips whole paragraphs and the first orphan answer does not
+        # take them, which leaves English text in the translated page: ask again for
+        # the prose still uncovered (page 8: 35 lines of one paragraph).
+        for _ in range(2):
+            left = _leftover_ids(lines, result, job.lang_in)
+            if not left or not groups:
+                break
+            extra = _ask_model(job, client, page, image, {
+                "existing": [{"ids": g["ids"], "tr": g.get("tr") or g.get("zh") or ""} for g in groups],
+                "orphans": [items[i] for i in left]}, index, ORPHAN_PROMPT)
+            before = len(taken)
+            _merge_orphans(lines, groups, taken, left, extra)
+            if len(taken) == before:
+                break
         _write_shared(shared, result)
     write_atomic(cache, json.dumps(result, ensure_ascii=False))
     return result
@@ -865,11 +982,13 @@ def _write_vertical(page: pymupdf.Page, rect, columns, text, colour, font: str) 
     return fs
 
 
-def _text_frame(rect, frame, obstacles):
+def _text_frame(rect, frame, obstacles, typical: float = 0):
     """Spend only the free space around a source block on padding and reflow."""
     for other in obstacles:
         if not frame.intersects(other):
             continue
+        if typical and other.width <= 5 * typical and rect.contains(other):
+            continue  # a stray OCR fragment inside the paragraph: write over it rather than drop the paragraph
         x = min(rect.x1, other.x1) - max(rect.x0, other.x0)
         y = min(rect.y1, other.y1) - max(rect.y0, other.y0)
         if x <= 0 or (y > 0 and x < 0.25 * min(rect.width, other.width)):
@@ -877,7 +996,8 @@ def _text_frame(rect, frame, obstacles):
                 frame.x1 = min(frame.x1, (rect.x1 + other.x0) / 2)
             else:
                 frame.x0 = max(frame.x0, (rect.x0 + other.x1) / 2)
-        elif y <= 0 or y < 0.25 * min(rect.height, other.height):
+        elif y <= 0 or y < 0.25 * min(rect.height, other.height) or (typical and y <= 1.5 * typical):
+            # (a row shared with a neighbour is cut between them; the text shrinks to fit)
             if rect.y0 + rect.y1 < other.y0 + other.y1:
                 frame.y1 = min(frame.y1, (rect.y1 + other.y0) / 2)
             else:
@@ -956,7 +1076,7 @@ def render_translation(doc: pymupdf.Document, index: int, lines, result, archive
         frame = pymupdf.Rect(rect.x0 - 0.12 * lh, rect.y0 - 0.2 * lh,
                              rect.x1 + max(0.12 * lh, 0.1 * rect.width),
                              max(rect.y1 + 0.3 * lh, rect.y0 - 0.2 * lh + 1.35 * fs)) & page.rect
-        frames[n] = _text_frame(rect, frame, obstacles)
+        frames[n] = _text_frame(rect, frame, obstacles, typical)
     # Cover first so later text is never painted over. The same bounds keep both
     # the mask and the translation out of neighboring paragraphs and columns.
     for (rect, lh, _fs, _text, boxes, _v), frame in zip(jobs, frames, strict=True):
