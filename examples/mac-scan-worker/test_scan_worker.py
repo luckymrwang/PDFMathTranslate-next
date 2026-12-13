@@ -510,13 +510,17 @@ class ScanWorkerTest(unittest.TestCase):
         scan_pipeline.review_page(job, client, page, page)
         self.assertEqual(calls[0]["model"], "gpt-6-luna")
 
-    def _light_run(self, hits, reviews, error=None):
+    def _light_run(self, hits, reviews, error=None, patched=()):
         job = self._job("light")
         job.output = "dual"
         seen = {"render": [], "check": [], "translate": []}
 
         def rule_hits(job, ocr, tess, pages):
             return hits
+
+        def patch(job, client, upright, ocr, tess, index):
+            seen.setdefault("patch", []).append(index)
+            return index in patched
 
         def render(job, upright, ocr, tess, total, chunk_ids, lo, hi, mono=False, dual=True):
             seen["render"].append((list(chunk_ids), mono, dual))
@@ -531,7 +535,8 @@ class ScanWorkerTest(unittest.TestCase):
             seen["translate"].append((list(pages), feedback))
 
         with mock.patch.multiple(scan_pipeline, _rule_hits=rule_hits, _render=render,
-                                 _quality_check=quality, _translate_all=translate_all):
+                                 _quality_check=quality, _translate_all=translate_all,
+                                 patch_leftovers=patch):
             scan_pipeline._light_quality_check(job, object(), "upright", "ocr", None, 3)
         return job, seen
 
@@ -562,11 +567,55 @@ class ScanWorkerTest(unittest.TestCase):
         self.assertEqual(seen["render"][-1], ([0], True, True), "redo renders the delivered pages too")
         self.assertEqual((job.report["checked"], job.report["redone"], job.report["problems"]), (1, 1, []))
 
+    def test_light_check_redoes_a_page_that_still_fails_once_more(self):
+        first = {2: ["残留原文：本合同自签订之日起生效"]}
+        second = {2: ["正文未翻译：本合同"]}
+        job, seen = self._light_run({2: ["残留原文：本合同自签订之日起生效"]}, [dict(first), dict(second), {}])
+        self.assertEqual(seen["translate"], [([2], first), ([2], second)])
+        self.assertEqual((job.report["redone"], job.report["problems"]), (1, []))
+
+    def test_light_check_stops_after_two_redos(self):
+        job, seen = self._light_run({2: ["残留原文：x"]},
+                                    [{2: ["残留原文：x"]}, {2: ["残留原文：x"]}, {2: ["正文未翻译：x"]}])
+        self.assertEqual(len(seen["translate"]), 2)
+        self.assertEqual([p["page"] for p in job.report["problems"]], [3])
+
+    def test_light_check_does_not_redo_layout_only_findings(self):
+        job, seen = self._light_run({2: ["残留原文：x"]}, [{2: ["文字重叠，日期后内容相互覆盖"]}])
+        self.assertEqual(seen["translate"], [], "a new translation cannot fix overlapping text")
+        self.assertEqual([p["page"] for p in job.report["problems"]], [3])
+
+    def test_light_check_stops_when_a_redo_makes_no_progress(self):
+        job, seen = self._light_run({2: ["残留原文：x"]},
+                                    [{2: ["正文未翻译：a"]}, {2: ["正文未翻译：a"]}])
+        self.assertEqual(len(seen["translate"]), 1, "no second redo when the first changed nothing")
+        self.assertEqual([p["page"] for p in job.report["problems"]], [3])
+
+    def test_light_check_patches_skipped_lines_before_reviewing(self):
+        job, seen = self._light_run({1: ["残留原文：x"]}, [{}], patched=(1,))
+        self.assertEqual(seen["patch"], [1])
+        self.assertEqual(seen["render"][0], ([0], True, True), "the patched chunk is rendered again, dual included")
+        self.assertEqual(seen["translate"], [], "a patch that satisfies the review needs no page redo")
+        self.assertEqual(job.report["patched"], 1)
+
     def test_light_check_failure_delivers_the_first_translation(self):
         job, seen = self._light_run({0: ["残留原文：x"]}, [], error=scan_pipeline.QuotaExhaustedError("usage limit"))
         self.assertEqual(seen["translate"], [])
         self.assertIn("QuotaExhaustedError", job.report["review_error"])
         self.assertIn("复核未完成，按首轮译文交付", scan_pipeline.format_report(job.report))
+
+    def test_patch_translates_only_the_skipped_lines(self):
+        pdf = self._page_pdf(self.root / "patch.pdf", ["First real sentence here", "Another real sentence here"])
+        job = self._job("patch1")
+        cache = job.workdir / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "0001.json").write_text(json.dumps({"groups": [{"ids": [0], "tr": "第一句"}], "keep": []}))
+        client, calls = self._model([{"covered": [], "groups": [{"ids": [1], "tr": "第二句"}]}])
+        self.assertTrue(scan_pipeline.patch_leftovers(job, client, pdf, pdf, None, 0))
+        saved = json.loads((cache / "0001.json").read_text())
+        self.assertEqual([g["tr"] for g in saved["groups"]], ["第一句", "第二句"], "the first group is untouched")
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(scan_pipeline.patch_leftovers(job, client, pdf, pdf, None, 0), "nothing left to patch")
 
     def test_orphan_pass_sees_the_page(self):
         pdf = self._page_pdf(self.root / "orphan.pdf", ["First real sentence here", "Another real sentence here"])
@@ -874,6 +923,16 @@ class ScanWorkerTest(unittest.TestCase):
         self.assertGreaterEqual(len(chars), 10)
         self.assertTrue(all(s["bbox"][2] - s["bbox"][0] < 15 for s in chars), "one character per row")
         self.assertIn("横排说明文字", out[0].get_text())
+
+
+class FirstJsonObjectTest(unittest.TestCase):
+    def test_trailing_text_and_repeated_object_are_ignored(self):
+        parse = scan_pipeline._first_json_object
+        self.assertEqual(parse('{"groups": [1]}'), {"groups": [1]})
+        self.assertEqual(parse('{"groups": [1]}\n{"groups": [2]}'), {"groups": [1]})
+        self.assertEqual(parse('{"groups": [1]}\n以上是翻译结果'), {"groups": [1]})
+        with self.assertRaises(json.JSONDecodeError):
+            parse('{"groups": [')
 
 
 class NormalizeTechnicalTest(unittest.TestCase):

@@ -603,6 +603,17 @@ def _system_prompt(job: Job, page: pymupdf.Page) -> str:
     return prompt + job.glossary
 
 
+def _first_json_object(raw: str):
+    """Parse the model's JSON answer, tolerating trailing text or a repeated object."""
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        if not exc.msg.startswith("Extra data"):
+            raise
+    # Models sometimes append a second object or a closing remark after the answer.
+    return json.JSONDecoder().raw_decode(raw.lstrip())[0]
+
+
 def _chat(job: Job, client, system: str, payload, images: list[str], what: str, key: str,
           model: str = "") -> dict:
     """One JSON-answer model call with retries, quota fallback and cancellation."""
@@ -628,7 +639,7 @@ def _chat(job: Job, client, system: str, payload, images: list[str], what: str, 
                 resp = client.chat.completions.create(model=models[0], messages=[
                     {"role": "system", "content": system}, {"role": "user", "content": content}])
             raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", (resp.choices[0].message.content or "").strip())
-            result = json.loads(raw)
+            result = _first_json_object(raw)
             if not isinstance(result, dict) or key not in result:
                 raise ValueError(f"no {key} in model answer")
             return result
@@ -738,17 +749,7 @@ def translate_page(job: Job, client, upright_path: Path, ocr_path: Path, index: 
                 "existing": [{"ids": g["ids"], "tr": g.get("tr") or g.get("zh") or ""} for g in groups],
                 "orphans": [items[i] for i in orphans]}, index,
                 ORPHAN_PROMPT + (REGROUP_HINT if dropped else ""))
-            for i in extra.get("covered") or []:
-                if isinstance(i, int) and i in orphans and i not in taken:
-                    n = _nearest_group(lines, groups, i)
-                    if n is not None:
-                        groups[n]["ids"] = sorted(groups[n]["ids"] + [i], key=lambda k: lines[k]["bbox"].y0)
-                        taken.add(i)
-            for g in extra["groups"]:
-                ids = [i for i in g.get("ids", []) if isinstance(i, int) and i in orphans and i not in taken]
-                if ids and not _spans_columns(lines, ids) and (g.get("tr") or g.get("zh")):
-                    taken.update(ids)
-                    groups.append({"ids": ids, "tr": g.get("tr") or g.get("zh")})
+            _merge_orphans(lines, groups, taken, orphans, extra)
         result = {"groups": groups, "keep": keep}
         _write_shared(shared, result)
     write_atomic(cache, json.dumps(result, ensure_ascii=False))
@@ -1233,6 +1234,58 @@ def _looks_like_prose(text: str, lang_in: str) -> bool:
     return len(re.findall(r"[^\W\d_]{3,}", text)) >= 3
 
 
+def _leftover_ids(lines: list[dict], result: dict, lang_in: str = "") -> list[int]:
+    """Prose lines no translation group covers (and the model did not choose to keep)."""
+    taken = {i for g in result.get("groups", []) for i in g.get("ids", [])} | set(result.get("keep") or [])
+    return [i for i in range(len(lines)) if i not in taken
+            and _looks_like_prose(lines[i]["text"], lang_in)
+            and not re.search(r"www\.|https?:|@|\.(com|org|net|gov)\b", lines[i]["text"], re.I)]
+
+
+def patch_leftovers(job: Job, client, upright, ocr, tess, index: int) -> bool:
+    """Translate only the lines a page's translation skipped and merge them into its cached result.
+
+    Cheaper and safer than translating the page again: what is already right stays untouched.
+    Returns whether the page changed.
+    """
+    cache = job.workdir / "cache" / f"{index + 1:04d}.json"
+    result = json.loads(cache.read_text())
+    with pymupdf.open(ocr) as doc:
+        lines = ocr_lines(doc[index], _backup_page(tess, index))
+    orphans = _leftover_ids(lines, result, job.lang_in)
+    if not orphans:
+        return False
+    page = pymupdf.open(upright)[index]
+    groups = result.get("groups", [])
+    taken = {i for g in groups for i in g["ids"]}
+    items = [{"id": i, "text": l["text"], "box": [round(v) for v in l["bbox"]]} for i, l in enumerate(lines)]
+    extra = _ask_model(job, client, page, _jpeg(page), {
+        "existing": [{"ids": g["ids"], "tr": g.get("tr") or g.get("zh") or ""} for g in groups],
+        "orphans": [items[i] for i in orphans]}, index, ORPHAN_PROMPT)
+    before = len(taken)
+    _merge_orphans(lines, groups, taken, orphans, extra)
+    if len(taken) == before:
+        return False
+    result["groups"] = groups
+    write_atomic(cache, json.dumps(result, ensure_ascii=False))
+    return True
+
+
+def _merge_orphans(lines: list[dict], groups: list[dict], taken: set, orphans: list[int], extra: dict):
+    """Fold the model's answer for skipped lines into groups (in place; taken grows)."""
+    for i in extra.get("covered") or []:
+        if isinstance(i, int) and i in orphans and i not in taken:
+            n = _nearest_group(lines, groups, i)
+            if n is not None:
+                groups[n]["ids"] = sorted(groups[n]["ids"] + [i], key=lambda k: lines[k]["bbox"].y0)
+                taken.add(i)
+    for g in extra["groups"]:
+        ids = [i for i in g.get("ids", []) if isinstance(i, int) and i in orphans and i not in taken]
+        if ids and not _spans_columns(lines, ids) and (g.get("tr") or g.get("zh")):
+            taken.update(ids)
+            groups.append({"ids": ids, "tr": g.get("tr") or g.get("zh")})
+
+
 def rule_issues(lines: list[dict], result: dict, info: list[dict], lang_in: str = "") -> list[str]:
     """Cheap checks: leftover source sentences and squeezed text.
 
@@ -1240,10 +1293,7 @@ def rule_issues(lines: list[dict], result: dict, info: list[dict], lang_in: str 
     from the image, so comparing OCR digits with the translation gives false alarms.
     """
     issues = []
-    taken = {i for g in result.get("groups", []) for i in g.get("ids", [])} | set(result.get("keep") or [])
-    left = [lines[i]["text"] for i in range(len(lines)) if i not in taken
-            and _looks_like_prose(lines[i]["text"], lang_in)
-            and not re.search(r"www\.|https?:|@|\.(com|org|net|gov)\b", lines[i]["text"], re.I)]
+    left = [lines[i]["text"] for i in _leftover_ids(lines, result, lang_in)]
     if left:
         issues.append(LEFTOVER + "；".join(t[:40] for t in left[:3]))
     for item in info:
@@ -1489,8 +1539,18 @@ def _light_quality_check(job: Job, client, upright, ocr, tess, total):
     job.report = report
     chunks = sorted({i // CHUNK for i in flagged})
     try:
+        # First the cheap fix: translate just the skipped lines of each flagged page.
+        patched = []
+        for i in flagged:
+            if patch_leftovers(job, client, upright, ocr, tess, i):
+                patched.append(i)
+        report["patched"] = len(patched)
+        if patched:
+            _render(job, upright, ocr, tess, total, sorted({i // CHUNK for i in patched}), 98, 98.2,
+                    mono=True, dual=job.output in ("dual", "both"))
         if job.output not in ("mono", "both"):  # the review looks at mono pages
-            _render(job, upright, ocr, tess, total, chunks, 98, 98.3, mono=True, dual=False)
+            _render(job, upright, ocr, tess, total, sorted(set(chunks) - {i // CHUNK for i in patched}),
+                    98.2, 98.3, mono=True, dual=False)
         found = _quality_check(job, client, upright, ocr, tess, flagged, 98.3, 98.6, confirm=True)
     except AbortedError:
         raise
@@ -1499,21 +1559,47 @@ def _light_quality_check(job: Job, client, upright, ocr, tess, total):
         return
     if not found:
         return
-    job.progress(f"重做 {len(found)} 页", 98.6)
-    for i in found:
-        (job.workdir / "cache" / f"{i + 1:04d}.json").unlink(missing_ok=True)
-    redo = sorted(found)
-    _translate_all(job, client, upright, ocr, tess, redo, 98.6, 98.8, feedback=found)
-    _render(job, upright, ocr, tess, total, sorted({i // CHUNK for i in redo}), 98.8, 99, mono=True)
-    try:
-        problems = _quality_check(job, client, upright, ocr, tess, redo, 99, 99.2, confirm=True)
-    except AbortedError:
-        raise
-    except Exception as exc:
-        report["review_error"] = f"{type(exc).__name__}: {exc}"[:200]
-        problems = {}
+    # Up to two redo rounds, each only for pages a new translation can still help: a page whose
+    # findings are all about layout (overlap, clipping) is left as is, and a page whose redo
+    # did not reduce the serious findings is not tried again. Both stay in the report.
     report["redone"] = len(found)
-    report["problems"] = _problem_items(problems)
+    final, problems = {}, found
+    bounds = ((98.6, 98.8, 98.8, 99, 99, 99.1), (99.1, 99.15, 99.15, 99.2, 99.2, 99.25))
+    for rnd, (lo1, hi1, lo2, hi2, lo3, hi3) in enumerate(bounds):
+        redo = sorted(i for i in problems if _redoable(problems[i]))
+        final.update({i: problems[i] for i in problems if i not in redo})
+        if not redo:
+            problems = {}
+            break
+        job.progress(f"重做 {len(redo)} 页", lo1)
+        for i in redo:
+            (job.workdir / "cache" / f"{i + 1:04d}.json").unlink(missing_ok=True)
+        _translate_all(job, client, upright, ocr, tess, redo, lo1, hi1, feedback={i: problems[i] for i in redo})
+        _render(job, upright, ocr, tess, total, sorted({i // CHUNK for i in redo}), lo2, hi2, mono=True)
+        before = problems
+        try:
+            problems = _quality_check(job, client, upright, ocr, tess, redo, lo3, hi3, confirm=True)
+        except AbortedError:
+            raise
+        except Exception as exc:
+            report["review_error"] = f"{type(exc).__name__}: {exc}"[:200]
+            problems = {}
+        for i in [i for i in problems if len(reportable(before[i])) and
+                  len(reportable(problems[i])) >= len(reportable(before[i]))]:
+            final[i] = problems.pop(i)  # no progress: another redo would not help either
+        if not problems:
+            break
+    final.update(problems)
+    report["problems"] = _problem_items(final)
+
+
+LAYOUT_WORDS = ("重叠", "叠印", "覆盖", "遮挡", "溢出", "截断", "错位", "压住")
+
+
+def _redoable(issues: list[str]) -> bool:
+    """False when every vision finding is about layout, which a new translation cannot change."""
+    review = reportable(issues)
+    return not review or not all(any(w in i for w in LAYOUT_WORDS) for i in review)
 
 
 def cleanup(workdir: Path):
