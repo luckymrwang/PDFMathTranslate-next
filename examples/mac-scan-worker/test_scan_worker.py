@@ -663,10 +663,10 @@ class ScanWorkerTest(unittest.TestCase):
 
     def test_numbers_are_covered_when_translation_changes_their_punctuation(self):
         line = self._line([("Singapore", 100, 160), ("189721,", 164, 210)])
-        box, _ = scan_pipeline.cover_box(line, "新加坡189721，新加坡", typical=12)
+        box, _ = scan_pipeline.cover_box(line, "新加坡 189721，新加坡", typical=12)
         self.assertEqual(box, line["bbox"], "the old postcode must not survive beside the translated one")
         line = self._line([("2018,", 100, 130), ("where", 134, 170), ("RBAC", 174, 210)])
-        box, _ = scan_pipeline.cover_box(line, "2018年，RBAC", typical=12)
+        box, _ = scan_pipeline.cover_box(line, "2018 年，RBAC", typical=12)
         self.assertEqual(box.x0, 100)
         # A source-only list number is still preserved.
         line = self._line([("4", 100, 112), ("Lecture", 117, 157)])
@@ -702,7 +702,7 @@ class ScanWorkerTest(unittest.TestCase):
         lines = [self._line([("Chinma", 90, 140), ("et", 144, 156), ("al.", 160, 174)], y0=260, y1=272),
                  self._line([("2015).", 90, 125)], y0=276, y1=288),
                  self._line([("2000).", 90, 125)], y0=500, y1=512)]
-        result = {"groups": [{"ids": [0], "tr": "（Chinma等，2015）"}], "keep": []}
+        result = {"groups": [{"ids": [0], "tr": "（Chinma 等，2015）"}], "keep": []}
         scan_pipeline._attach_citation_fragments(lines, result)
         self.assertEqual(result["groups"][0]["ids"], [0, 1])
         self.assertNotIn(2, result["groups"][0]["ids"], "a distant page number must not be covered")
@@ -714,30 +714,30 @@ class ScanWorkerTest(unittest.TestCase):
                  self._line([("2010))", 90, 125), (".", 129, 132)], y0=276, y1=288),
                  self._line([("An", 90, 110), ("ordinary", 114, 170), ("sentence", 174, 230)], y0=300, y1=312),
                  self._line([("2020).", 90, 125)], y0=316, y1=328)]
-        result = {"groups": [{"ids": [0], "tr": "（引自Bang等（Bang等"}, {"ids": [2], "tr": "普通句子。"}], "keep": []}
+        result = {"groups": [{"ids": [0], "tr": "（引自 Bang 等（Bang 等"}, {"ids": [2], "tr": "普通句子。"}], "keep": []}
         scan_pipeline._attach_citation_fragments(lines, result)
         self.assertEqual(result["groups"][0]["ids"], [0, 1])
-        self.assertEqual(result["groups"][0]["tr"], "（引自Bang等（Bang等 2010））")
+        self.assertEqual(result["groups"][0]["tr"], "（引自 Bang 等（Bang 等 2010））")
         self.assertEqual(result["groups"][1], {"ids": [2], "tr": "普通句子。"})
 
     def test_tail_citation_year_is_restored_only_to_an_unfinished_translation(self):
         lines = [self._line([("RBAC.", 90, 130), ("(Reproduced", 134, 205), ("from", 209, 239),
                              ("(Hajtó", 243, 290), ("et", 294, 306), ("al.", 310, 324),
                              ("2016))", 328, 375), (".", 379, 382)], y0=260, y1=272)]
-        result = {"groups": [{"ids": [0], "tr": "（引自Hajtó（Hajtó等"}]}
+        result = {"groups": [{"ids": [0], "tr": "（引自 Hajtó（Hajtó 等"}]}
         scan_pipeline._restore_tail_citations(lines, result)
-        self.assertEqual(result["groups"][0]["tr"], "（引自Hajtó（Hajtó等 2016））")
+        self.assertEqual(result["groups"][0]["tr"], "（引自 Hajtó（Hajtó 等 2016））")
         result["groups"][0]["tr"] = "完整句子。"
         scan_pipeline._restore_tail_citations(lines, result)
         self.assertEqual(result["groups"][0]["tr"], "完整句子。")
 
     def test_english_cleanup_detector_ignores_citations_and_units(self):
         check = scan_pipeline._needs_cleanup
-        self.assertTrue(check("全球产量为741 million tons", "en", "zh"))
+        self.assertTrue(check("全球产量为 741 million tons", "en", "zh"))
         self.assertTrue(check("不 digestible 多糖", "en", "zh"))
-        self.assertFalse(check("（Mccaskill and Zhang 1999）", "en", "zh"))
+        self.assertFalse(check("(Mccaskill and Zhang 1999)", "en", "zh"))
         self.assertFalse(check("BioBran RBAC 45 mg/kg", "en", "zh"))
-        self.assertFalse(check("20亿人", "en", "zh"))
+        self.assertFalse(check("20 亿人", "en", "zh"))
 
     def test_formula_beside_a_label_is_not_covered(self):
         line = self._line([(">", 192, 214), ("ak", 218, 245), ("-", 249, 266), ("Term", 270, 305),

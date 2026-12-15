@@ -229,7 +229,7 @@ const adDailyLimit = 5
 // enginePointsPerPage lists the engines whose pages points can redeem and the
 // points each page costs: Bing 10, DeepSeek 20 (its cash price is twice Bing's).
 // Only pages the points cannot cover are charged at the engine's cash price
-// (Bing 0.1 元/页, DeepSeek 0.2 元/页). Google and the remaining AI models are cash-only.
+// (Bing 0.1 元/页，DeepSeek 0.2 元/页). Google and the remaining AI models are cash-only.
 var enginePointsPerPage = map[string]int{"Bing": pointsPerPage, "DeepSeek-V4.1-Flash": 2 * pointsPerPage}
 
 var chinaTime = time.FixedZone("Asia/Shanghai", 8*60*60)

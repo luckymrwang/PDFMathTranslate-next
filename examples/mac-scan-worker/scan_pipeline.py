@@ -1858,7 +1858,7 @@ def _light_quality_check(job: Job, client, upright, ocr, tess, total):
     report["redone"] = len(found)
     final, problems = {}, found
     bounds = ((98.6, 98.8, 98.8, 99, 99, 99.1), (99.1, 99.15, 99.15, 99.2, 99.2, 99.25))
-    for rnd, (lo1, hi1, lo2, hi2, lo3, hi3) in enumerate(bounds):
+    for lo1, hi1, lo2, hi2, lo3, hi3 in bounds:
         redo = sorted(i for i in problems if _redoable(problems[i]))
         final.update({i: problems[i] for i in problems if i not in redo})
         if not redo:

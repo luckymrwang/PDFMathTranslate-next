@@ -35,7 +35,7 @@ func TestPointsReportTotals(t *testing.T) {
 	}
 	text := strings.Join(details, "\n")
 	if !strings.Contains(text, "2 单，5 页") || !strings.Contains(text, "原稿.pdf") ||
-		!strings.Contains(text, "results/user-a/｜A-mono.pdf、A-dual.pdf") ||
+		!strings.Contains(text, "results/user-a/｜A-mono.pdf, A-dual.pdf") ||
 		strings.Index(text, "• A") >= strings.Index(text, "• B") {
 		t.Fatalf("wrong breakdown: %s", text)
 	}
@@ -56,7 +56,7 @@ func TestDailyReportCarriesThePointsDigest(t *testing.T) {
 	}
 	title, body := s.dailyReport(time.Now())
 	if !strings.Contains(body, "💰 纯积分交付（昨日）") || !strings.Contains(body, "1 位用户，1 单，扣积分 4 页") ||
-		!strings.Contains(body, "论文.pdf") || !strings.Contains(body, "results/user-a/｜Tpoints-mono.pdf、Tpoints-dual.pdf") ||
+		!strings.Contains(body, "论文.pdf") || !strings.Contains(body, "results/user-a/｜Tpoints-mono.pdf, Tpoints-dual.pdf") ||
 		strings.Contains(body, "user-a") {
 		t.Fatalf("daily report lacks the points digest: %s\n%s", title, body)
 	}
