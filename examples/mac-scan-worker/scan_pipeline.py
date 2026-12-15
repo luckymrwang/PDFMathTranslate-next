@@ -59,7 +59,7 @@ SYSTEM = """你是专业的文档译者。用户会发来一页扫描文档的�
 
 分组规则：
 - 同一句话/同一段落因换行被拆成的多行（上下相邻、对齐、属于同一段、位于同一栏）合并为一组，ids 按阅读顺序列出。跨栏续接的段落也必须分开，分别翻译各栏的内容。
-- 单独成行的纯编号（如 2.6.1、(a)、(ii)、1.）不要翻译、不要放进任何组，它们保留在原图上。
+- 单独成行的纯编号（如 2.6.1、(a)、(ii)、1.）不要翻译、不要放进任何组，它们保留在原图上；但段末的引文/年份残片（如 “2015).”、“2010))”）不是编号，必须并入对应句子的组。独立编号未放进组时，译文不要重复这个编号。
 - 带文字的标题要翻译（如 “Section 14.1” 译为 “第14.1条”，“ARTICLE 14” 译为 “第14条”）。
 - 表格的不同行、不同单元格、不同卡片、不同项目符号条目一律分开，不要合并。
 - 每个 id 只能出现在一个组里；不需要翻译的行（纯数字、金额、百分比、日期数字、公式、代码、页码、签名、logo）不要输出。
@@ -72,7 +72,8 @@ SYSTEM = """你是专业的文档译者。用户会发来一页扫描文档的�
 - 数字、金额、日期、期限、条款编号、交叉引用、公式、变量名、代码、单位必须与图片完全一致。
 - 图纸上的规格尺寸和标准号（如 ⌀48×4、M20×80、NB/T 47003.1-2022）逐字符对照图片核对：直径符号写成 ⌀，不要读成数字 0 或 8；标准号中的 T 不能丢；拿不准就保持 OCR 原样，不要猜。
 - """ + NAME_RULE + """
-- 使用该领域规范术语，译文简洁，长度尽量不超过原文所占空间。不要用括号附注原文。"""
+- 使用该领域规范术语，译文简洁，长度尽量不超过原文所占空间。不要用括号附注原文。
+- 除按人名规则保留的人名、拉丁学名、缩写、代码、变量和单位符号外，译文里不得残留源语言词句。机构名和数量表达也必须翻译，例如 “Food and Agriculture Organization” 译为“联合国粮食及农业组织”，“2 billion people” 译为“20亿人”，“million tons” 译为“百万吨”。"""
 # autocorrect-enable
 
 
@@ -327,12 +328,19 @@ def _blank_lines(page: pymupdf.Page) -> list[dict]:
 
 
 # ---------------------------------------------------------------- translation
+# Numeric-only citation tails and one-letter words are text too. Dropping them at the
+# OCR boundary leaves "2015)." below a translated paragraph or "a" beside its sentence.
+_CITATION_FRAGMENT = re.compile(r"[([]?\s*(?:19|20)\d{2}[a-z]?(?:\s*[)\].,;:?])*", re.I)
+_SHORT_WORD = re.compile(r"[^\W\d_]{1,2}[.,;:!?)]?")
+
+
 def _page_lines(page: pymupdf.Page) -> list[dict]:
     lines = []
     for block in page.get_text("dict")["blocks"]:
         for line in block.get("lines", []):
             text = re.sub(r"\s+", " ", " ".join(s["text"] for s in line["spans"])).strip()
-            if text and re.search(r"[^\W\d_]{2,}", text):
+            if text and (re.search(r"[^\W\d_]{2,}", text) or _CITATION_FRAGMENT.fullmatch(text)
+                         or _SHORT_WORD.fullmatch(text)):
                 # OCR writes one span per word: keep their boxes to trim the cover later.
                 words = [(s["text"].strip(), pymupdf.Rect(s["bbox"])) for s in line["spans"] if s["text"].strip()]
                 lines.append({"bbox": pymupdf.Rect(line["bbox"]), "text": text, "words": words})
@@ -375,10 +383,19 @@ def cover_box(line: dict, translation: str, typical: float) -> tuple[pymupdf.Rec
     if len(words) < 2:
         return line["bbox"], line["text"]
     carried = re.sub(r"[\s_]", "", translation)
+    # Punctuation and decimal separators commonly change in translation ("2009)." ->
+    # "2009）。"). Compare the numeric values as well as the literal token, or the old
+    # year/postcode survives beside a translation that already contains the same number.
+    def numbers(text):
+        return [re.sub(r"\D", "", n) for n in re.findall(r"\d+(?:[.,:/–—-]\d+)*", text)]
+    carried_numbers = set(numbers(translation))
     tall = line["bbox"].height >= 1.6 * typical
 
     def symbol(token):  # no letters, and not carried into the translation
-        return _letters(token) == 0 and re.sub(r"\s", "", token) not in carried
+        if _letters(token) or re.sub(r"\s", "", token) in carried:
+            return False
+        values = numbers(token)
+        return not values or not all(n in carried_numbers for n in values)
 
     def droppable(token):
         return symbol(token) or (tall and 0 < _letters(token) < 3)
@@ -593,6 +610,42 @@ def _join_row_fragments(lines: list[dict], gutter: float | None) -> list[dict]:
     return out
 
 
+def _dot_leader(line: dict, page: pymupdf.Page | None) -> bool:
+    """A dotted TOC leader that backup OCR hallucinated into alphabetic gibberish.
+
+    The OCR text cannot identify these reliably ("omnes teas teense 76" looks like
+    ordinary words). In the scan, however, almost all of the ink sits on a few rows
+    of repeated tiny dots. Real prose has letter strokes spread over most of its height.
+    Only backup-only lines are checked, so this extra raster work stays small.
+    """
+    words = line.get("words") or []
+    box = line["bbox"]
+    if page is None or len(words) < 2 or box.width < 40:
+        return False
+    # Ignore a real page number at the end; its vertical strokes are not leader dots.
+    if re.fullmatch(r"\d+[.,]?", words[-1][0]):
+        words = words[:-1]
+    if not words:
+        return False
+    box = pymupdf.Rect(min(r.x0 for _, r in words), box.y0, max(r.x1 for _, r in words), box.y1)
+    pix = page.get_pixmap(dpi=144, clip=box, colorspace=pymupdf.csGRAY)
+    if pix.width < 80 or pix.height < 6:
+        return False
+    busy = 0
+    most_runs = 0
+    for y in range(pix.height):
+        row = pix.samples[y * pix.width:(y + 1) * pix.width]
+        runs = 0
+        dark = False
+        for value in row:
+            if value < 180 and not dark:
+                runs += 1
+            dark = value < 180
+        busy += runs >= 6
+        most_runs = max(most_runs, runs)
+    return most_runs >= 8 and busy <= max(4, pix.height // 4)
+
+
 def ocr_lines(page: pymupdf.Page, backup: pymupdf.Page | None = None) -> list[dict]:
     """Apple OCR lines, plus Tesseract lines where Apple OCR dropped a whole line.
 
@@ -617,7 +670,8 @@ def ocr_lines(page: pymupdf.Page, backup: pymupdf.Page | None = None) -> list[di
                  if (len(re.findall(r"[^\W\d_]{2,}", l["text"])) >= 2
                      or (l.get("cell") and re.search(r"[^\W\d_]{3,}", l["text"]))
                      or _paragraph_tail(l, lines, typical))
-                 and not any(_overlaps(l["bbox"], b) for b in found)]
+                 and not any(_overlaps(l["bbox"], b) for b in found)
+                 and not _dot_leader(l, backup)]
         _fix_acronyms(lines, backup_lines)
         if extra:
             lines = sorted(lines + extra, key=lambda l: (round(l["bbox"].y0 / 4), l["bbox"].x0))
@@ -661,6 +715,121 @@ ORPHAN_PROMPT = """
 # Added when a page's first answer kept grouping lines across columns or table cells.
 REGROUP_HINT = """
 这些行来自表格或多栏版面：每个单元格、每一栏单独成组，同一组的行必须在同一栏、同一单元格内，不能把并排的行放进一组。"""
+
+
+CLEANUP_PROMPT = """
+
+补充任务：以下各组译文可能夹带了未翻译的英文。逐组检查并把普通英文词句译成中文，例如 million tons 译为“百万吨”、digestible 译为“可消化的”。
+source 是原文，tr 是待检查译文。人名、拉丁学名、缩写、代码、变量、单位符号及引用格式保持原样；数字不得增减或改变，已有中文不要重写。
+只输出有修改的组，ids 必须与输入完全相同；都不需要修改就输出空数组。"""
+
+
+_ENGLISH_LEFT_OVER = re.compile(r"(?<![A-Za-z])[a-z][a-z-]{3,}(?![A-Za-z])")
+
+
+def _needs_cleanup(text: str, lang_in: str, lang_out: str) -> bool:
+    """Lower-case English prose inside a Chinese answer (not names, acronyms or units)."""
+    if lang_in != "en" or lang_out != "zh":
+        return False
+    # "and" is normally part of a preserved author citation; longer words such as
+    # "million" / "digestible" are worth one focused check. A Latin binomial may
+    # trigger the check too, and the model is explicitly told to preserve it.
+    return any(word not in {"and"} for word in _ENGLISH_LEFT_OVER.findall(text))
+
+
+def _cleanup_translation(job: Job, client, page: pymupdf.Page, image: str, lines: list[dict],
+                         groups: list[dict], index: int):
+    """Polish only groups with likely English fragments; never regroup or retranslate a page."""
+    candidates = [g for g in groups if _needs_cleanup(g.get("tr") or g.get("zh") or "", job.lang_in, job.lang_out)]
+    if not candidates:
+        return
+    payload = {"groups": [{"ids": g["ids"], "source": " ".join(lines[i]["text"] for i in g["ids"]),
+                           "tr": g.get("tr") or g.get("zh") or ""} for g in candidates]}
+    try:
+        answer = _ask_model(job, client, page, image, payload, index, CLEANUP_PROMPT)
+    except RuntimeError as exc:  # an optional polish must not discard a finished translation
+        logging.getLogger(__name__).warning("page %d: English-fragment cleanup skipped: %s", index + 1, exc)
+        return
+    original = {tuple(g["ids"]): g for g in candidates}
+    for fixed in answer["groups"]:
+        if not isinstance(fixed, dict):
+            continue
+        target = original.get(tuple(fixed.get("ids") or []))
+        text = fixed.get("tr") or fixed.get("zh")
+        if target is not None and isinstance(text, str) and text.strip():
+            target["tr"] = normalize_technical(text)
+            target.pop("zh", None)
+
+
+def _restore_citation_year(text: str, fragment: str) -> str:
+    """Put a dropped year back before the citation's closing punctuation."""
+    year = re.search(r"(?:19|20)\d{2}[a-z]?", fragment, re.I).group(0)
+    if year in text:
+        return text
+    match = re.search(r"([)）]*)([。.!?！？]*)$", text)
+    base, closings, sentence_end = text[:match.start()], match.group(1), match.group(2)
+    missing = max(0, text.count("(") + text.count("（") - text.count(")") - text.count("）"))
+    separator = "" if base.rstrip().endswith(("(", "（")) else " "
+    return f"{base.rstrip()}{separator}{year}{closings}{'）' * missing}{sentence_end}"
+
+
+def _attach_citation_fragments(lines: list[dict], result: dict):
+    """Attach a detached year to its citation, restoring it if the model omitted it.
+
+    Models often call "2010))" a number and leave it out even after the orphan pass.
+    A year already present in the adjacent translation is safe to cover. If it is absent,
+    restore it only when the preceding source line has an unclosed citation parenthesis;
+    an ordinary nearby page number or paragraph must not acquire a spurious year.
+    """
+    groups = result.get("groups", [])
+    taken = {i for g in groups for i in g.get("ids", [])} | set(result.get("keep") or [])
+    typical = statistics.median(l["bbox"].height for l in lines) if lines else 10
+    for i, line in enumerate(lines):
+        if i in taken or not _CITATION_FRAGMENT.fullmatch(line["text"]):
+            continue
+        year = re.search(r"(?:19|20)\d{2}", line["text"]).group(0)
+        box, best = line["bbox"], None
+        for n, group in enumerate(groups):
+            ids = group.get("ids", [])
+            if not ids or _spans_columns(lines, [*ids, i]):
+                continue
+            translation = group.get("tr") or group.get("zh") or ""
+            previous = [j for j in ids if lines[j]["bbox"].y0 < box.y0]
+            if not previous:
+                continue
+            tail = lines[max(previous, key=lambda j: (lines[j]["bbox"].y0, lines[j]["bbox"].x0))]["text"]
+            unfinished = tail.count("(") > tail.count(")") or tail.count("[") > tail.count("]")
+            if year not in translation and not unfinished:
+                continue
+            distance = min(max(box.y0 - lines[j]["bbox"].y1, lines[j]["bbox"].y0 - box.y1, 0)
+                           + max(box.x0 - lines[j]["bbox"].x1, lines[j]["bbox"].x0 - box.x1, 0) for j in ids)
+            if best is None or distance < best[0]:
+                best = (distance, n)
+        if best is not None and best[0] <= 4 * typical:
+            group = groups[best[1]]
+            group["ids"] = sorted([*group["ids"], i],
+                                  key=lambda j: (lines[j]["bbox"].y0, lines[j]["bbox"].x0))
+            key = "tr" if "tr" in group else "zh"
+            group[key] = _restore_citation_year(group.get(key) or "", line["text"])
+            taken.add(i)
+
+
+def _restore_tail_citations(lines: list[dict], result: dict):
+    """Restore a year the model dropped from the citation on a group's last source line."""
+    for group in result.get("groups", []):
+        ids = group.get("ids", [])
+        key = "tr" if "tr" in group else "zh"
+        translation = group.get(key) or ""
+        if not ids or not translation:
+            continue
+        # An unclosed translated parenthesis is the signature of a truncated author/year
+        # citation. Do not append numbers to an otherwise complete, ordinary paragraph.
+        if translation.count("(") + translation.count("（") <= translation.count(")") + translation.count("）"):
+            continue
+        tail = lines[max(ids, key=lambda j: (lines[j]["bbox"].y0, lines[j]["bbox"].x0))]["text"]
+        years = re.findall(r"(?:19|20)\d{2}[a-z]?", tail, re.I)
+        if years and "(" in tail and ")" in tail:
+            group[key] = _restore_citation_year(translation, years[-1])
 
 
 def _spans_columns(lines: list[dict], ids: list[int]) -> bool:
@@ -868,6 +1037,9 @@ def translate_page(job: Job, client, upright_path: Path, ocr_path: Path, index: 
             _merge_orphans(lines, groups, taken, left, extra)
             if len(taken) == before:
                 break
+        _attach_citation_fragments(lines, result)
+        _restore_tail_citations(lines, result)
+        _cleanup_translation(job, client, page, image, lines, groups, index)
         _write_shared(shared, result)
     write_atomic(cache, json.dumps(result, ensure_ascii=False))
     return result
@@ -1085,9 +1257,10 @@ def render_translation(doc: pymupdf.Document, index: int, lines, result, archive
         bg, _ = _colours(pix, rect)
         for b in boxes:
             pad_x, pad_y = 0.12 * lh, 0.15 * lh  # tight, so table borders survive
+            # The frame constrains the new translation, not erasure of this group's own
+            # source lines. Clipping the cover to a frame narrowed by a neighbour leaves
+            # half-covered glyphs behind (black scraps above the Chinese paragraph).
             cover = pymupdf.Rect(b.x0 - pad_x, b.y0 - pad_y, b.x1 + pad_x, b.y1 + pad_y)
-            if frame is not None:
-                cover &= frame
             if not cover.is_empty:
                 page.draw_rect(cover, color=None, fill=bg, overlay=True)
     for n, ((rect, _lh, fs, text, boxes, vertical), frame) in enumerate(zip(jobs, frames, strict=True)):

@@ -661,6 +661,84 @@ class ScanWorkerTest(unittest.TestCase):
         self.assertEqual(scan_pipeline.cover_box(line, "2023年度报告", typical=12)[0].x0, 100)
         # autocorrect-enable
 
+    def test_numbers_are_covered_when_translation_changes_their_punctuation(self):
+        line = self._line([("Singapore", 100, 160), ("189721,", 164, 210)])
+        box, _ = scan_pipeline.cover_box(line, "新加坡189721，新加坡", typical=12)
+        self.assertEqual(box, line["bbox"], "the old postcode must not survive beside the translated one")
+        line = self._line([("2018,", 100, 130), ("where", 134, 170), ("RBAC", 174, 210)])
+        box, _ = scan_pipeline.cover_box(line, "2018年，RBAC", typical=12)
+        self.assertEqual(box.x0, 100)
+        # A source-only list number is still preserved.
+        line = self._line([("4", 100, 112), ("Lecture", 117, 157)])
+        self.assertEqual(scan_pipeline.cover_box(line, "讲座", typical=12)[0].x0, 117)
+
+    def test_citation_tails_and_short_words_survive_ocr_ingestion(self):
+        with scan_pipeline.pymupdf.open() as doc:
+            page = doc.new_page(width=300, height=300)
+            for y, text in ((80, "a"), (110, "2015)."), (140, "2010)) ."), (170, "5"), (200, "ordinary text")):
+                page.insert_text((50, y), text, fontsize=12)
+            texts = [line["text"] for line in scan_pipeline._page_lines(page)]
+        self.assertIn("a", texts)
+        self.assertIn("2015).", texts)
+        self.assertIn("2010)) .", texts)
+        self.assertIn("ordinary text", texts)
+        self.assertNotIn("5", texts, "a standalone page number is not a citation fragment")
+
+    def test_dot_leader_noise_is_not_a_backup_text_line(self):
+        with scan_pipeline.pymupdf.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            for x in range(250, 500, 8):
+                page.draw_circle((x, 100), 0.6, color=None, fill=(0, 0, 0))
+            page.insert_text((175, 200), "ordinary words in a paragraph", fontsize=10)
+            leader = {"bbox": scan_pipeline.pymupdf.Rect(245, 94, 505, 106), "text": "awe xerr eernee 69",
+                      "words": [("awe", scan_pipeline.pymupdf.Rect(250, 94, 450, 106)),
+                                ("69", scan_pipeline.pymupdf.Rect(495, 94, 505, 106))]}
+            prose = {"bbox": scan_pipeline.pymupdf.Rect(170, 186, 360, 204), "text": "ordinary words in a paragraph",
+                     "words": [("ordinary", scan_pipeline.pymupdf.Rect(175, 186, 220, 204))]}
+            self.assertTrue(scan_pipeline._dot_leader(leader, page))
+            self.assertFalse(scan_pipeline._dot_leader(prose, page))
+
+    def test_detached_citation_is_attached_only_to_a_translation_with_that_year(self):
+        lines = [self._line([("Chinma", 90, 140), ("et", 144, 156), ("al.", 160, 174)], y0=260, y1=272),
+                 self._line([("2015).", 90, 125)], y0=276, y1=288),
+                 self._line([("2000).", 90, 125)], y0=500, y1=512)]
+        result = {"groups": [{"ids": [0], "tr": "（Chinma等，2015）"}], "keep": []}
+        scan_pipeline._attach_citation_fragments(lines, result)
+        self.assertEqual(result["groups"][0]["ids"], [0, 1])
+        self.assertNotIn(2, result["groups"][0]["ids"], "a distant page number must not be covered")
+
+    def test_detached_year_is_restored_to_an_unfinished_citation(self):
+        lines = [self._line([("(Reproduced", 90, 160), ("from", 164, 194), ("Bang", 198, 230),
+                             ("et", 234, 246), ("al.", 250, 264), ("(Bang", 268, 310),
+                             ("et", 314, 326), ("al.", 330, 344)], y0=260, y1=272),
+                 self._line([("2010))", 90, 125), (".", 129, 132)], y0=276, y1=288),
+                 self._line([("An", 90, 110), ("ordinary", 114, 170), ("sentence", 174, 230)], y0=300, y1=312),
+                 self._line([("2020).", 90, 125)], y0=316, y1=328)]
+        result = {"groups": [{"ids": [0], "tr": "（引自Bang等（Bang等"}, {"ids": [2], "tr": "普通句子。"}], "keep": []}
+        scan_pipeline._attach_citation_fragments(lines, result)
+        self.assertEqual(result["groups"][0]["ids"], [0, 1])
+        self.assertEqual(result["groups"][0]["tr"], "（引自Bang等（Bang等 2010））")
+        self.assertEqual(result["groups"][1], {"ids": [2], "tr": "普通句子。"})
+
+    def test_tail_citation_year_is_restored_only_to_an_unfinished_translation(self):
+        lines = [self._line([("RBAC.", 90, 130), ("(Reproduced", 134, 205), ("from", 209, 239),
+                             ("(Hajtó", 243, 290), ("et", 294, 306), ("al.", 310, 324),
+                             ("2016))", 328, 375), (".", 379, 382)], y0=260, y1=272)]
+        result = {"groups": [{"ids": [0], "tr": "（引自Hajtó（Hajtó等"}]}
+        scan_pipeline._restore_tail_citations(lines, result)
+        self.assertEqual(result["groups"][0]["tr"], "（引自Hajtó（Hajtó等 2016））")
+        result["groups"][0]["tr"] = "完整句子。"
+        scan_pipeline._restore_tail_citations(lines, result)
+        self.assertEqual(result["groups"][0]["tr"], "完整句子。")
+
+    def test_english_cleanup_detector_ignores_citations_and_units(self):
+        check = scan_pipeline._needs_cleanup
+        self.assertTrue(check("全球产量为741 million tons", "en", "zh"))
+        self.assertTrue(check("不 digestible 多糖", "en", "zh"))
+        self.assertFalse(check("（Mccaskill and Zhang 1999）", "en", "zh"))
+        self.assertFalse(check("BioBran RBAC 45 mg/kg", "en", "zh"))
+        self.assertFalse(check("20亿人", "en", "zh"))
+
     def test_formula_beside_a_label_is_not_covered(self):
         line = self._line([(">", 192, 214), ("ak", 218, 245), ("-", 249, 266), ("Term", 270, 305),
                            ("(general", 309, 357), ("term)", 361, 398)], y0=166, y1=196)
@@ -902,6 +980,29 @@ class ScanWorkerTest(unittest.TestCase):
                     glyphs = [char for trace in traces for char in trace["chars"] if chr(char[0]) == prefix]
                     self.assertTrue(glyphs)
                     self.assertTrue(all(allowed.contains(pdf.Rect(char[3])) for char in glyphs), prefix)
+
+    def test_source_cover_is_not_clipped_to_a_narrow_translation_frame(self):
+        pdf = scan_pipeline.pymupdf
+        if not (scan_pipeline.FONT_DIR / "SourceHanSansCN-Regular.ttf").exists():
+            self.skipTest("Source Han fonts not installed")
+        with pdf.open() as doc:
+            doc.new_page(width=400, height=400)
+            source = pdf.Rect(20, 30, 180, 44)
+            lines = [{"bbox": source, "text": "A full line of source text", "words": []}]
+            result = {"groups": [{"ids": [0], "tr": "译文"}]}
+            archive = pdf.Archive(str(scan_pipeline.FONT_DIR))
+            covered, original = [], pdf.Page.draw_rect
+
+            def record(page, rect, *args, **kwargs):
+                covered.append(pdf.Rect(rect))
+                return original(page, rect, *args, **kwargs)
+
+            with mock.patch.object(scan_pipeline, "_text_frame", return_value=pdf.Rect(20, 30, 100, 44)), \
+                    mock.patch.object(pdf.Page, "draw_rect", record):
+                out, _ = scan_pipeline.render_translation(doc, 0, lines, result, archive, "SourceHanSansCN")
+                out.close()
+        self.assertTrue(any(box.contains(source) for box in covered),
+                        "a narrow text frame must not leave the right half of the source line visible")
 
     def test_vertical_groups_are_written_as_columns(self):
         if not (scan_pipeline.FONT_DIR / "SourceHanSansCN-Regular.ttf").exists():
