@@ -27,7 +27,7 @@ def test_readable_page_is_not_a_scan(tmp_path):
     assert http_api._is_scanned_pdf(path) is False
 
 
-def test_garbled_text_counts_as_no_text(monkeypatch):
+def test_garbled_text_counts_as_no_text():
     class Page:
         def get_texttrace(self):
             return [{"chars": [(0x17, 0)] * 40 + [(ord("A"), 0)] * 5}]
