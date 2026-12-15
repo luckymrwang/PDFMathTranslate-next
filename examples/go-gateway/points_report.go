@@ -98,7 +98,7 @@ func pointsReportText(orders []PayOrder, day time.Time) (string, []string) {
 			}
 			archive := "暂无归档记录"
 			if len(objects) > 0 {
-				archive = pointsReportField(folder) + "/｜" + strings.Join(objects, "、")
+				archive = pointsReportField(folder) + "/｜" + strings.Join(objects, ", ")
 			}
 			details = append(details, fmt.Sprintf("• %s｜%d 页｜原文件：%s\n  对象存储：%s",
 				o.ID, o.CreditPages, pointsReportField(o.Name), archive))
