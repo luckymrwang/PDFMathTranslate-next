@@ -149,9 +149,10 @@ func qaNote(o PayOrder) string {
 
 func (s *Server) writeScanStatus(w http.ResponseWriter, order PayOrder, taskID string) {
 	state, stage := "queued", "排队等待识别扫描件"
+	template := s.scanTemplate(order, time.Now().Unix())
 	if order.ScanHeld {
 		writeJSON(w, http.StatusOK, map[string]any{"id": taskID, "state": "running",
-			"stage": "质量复核中，完成后自动交付", "progress": 99.0})
+			"stage": "质量复核中，完成后自动交付", "progress": 99.0, "reminder_template": template, "reminder_enabled": order.ScanReminder != ""})
 		return
 	}
 	if order.ScanLease > time.Now().Unix() {
@@ -161,7 +162,7 @@ func (s *Server) writeScanStatus(w http.ResponseWriter, order PayOrder, taskID s
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": taskID, "state": state, "stage": stage,
-		"progress": order.ScanProgress})
+		"progress": order.ScanProgress, "reminder_template": template, "reminder_enabled": order.ScanReminder != ""})
 }
 
 func (s *Server) handleScanWorker(w http.ResponseWriter, r *http.Request) {
@@ -468,6 +469,7 @@ func optionalLine(text string) string {
 
 // deliverScanOrder moves a delivered order's results to object storage.
 func (s *Server) deliverScanOrder(id string) {
+	s.notifyTranslationReady(id)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	if err := s.uploadArchived(ctx, id); err != nil {

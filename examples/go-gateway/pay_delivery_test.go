@@ -470,3 +470,67 @@ func TestFailedPointsUpgradeReplacementCanUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOrdinaryTranslationReminder(t *testing.T) {
+	s := testPayServer(t)
+	sent := make(chan string, 2)
+	wx := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var msg struct {
+			User     string `json:"touser"`
+			Template string `json:"template_id"`
+		}
+		if json.NewDecoder(r.Body).Decode(&msg) != nil || msg.Template != "tpl" {
+			t.Error("wrong template")
+		}
+		writeJSON(w, 200, map[string]int{"errcode": 0})
+		sent <- msg.User
+	}))
+	defer wx.Close()
+	s.pay.client = &XPayClient{BaseURL: wx.URL, HTTP: wx.Client(), token: "token", expires: time.Now().Add(time.Hour)}
+	s.scanMessage.Store(&scanMessage{id: "tpl", fields: map[string]string{"文档名字": "thing1", "翻译状态": "phrase2", "时间": "time3", "备注": "thing4"}})
+	python := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/translate/doc":
+			writeJSON(w, 200, map[string]string{"state": "running"})
+		case "/v1/translate/doc/mono":
+			io.WriteString(w, "%PDF-mono")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer python.Close()
+	s.pdf2zh = NewPdf2zhClient(python.URL)
+	order := paidOrderFixture(t, s, "Tnormal", "doc", 0)
+	subscribe := func() int {
+		w := httptest.NewRecorder()
+		s.handleTranslateTask(w, ownRequest("POST", "/api/translate/doc/reminder", "owner", strings.NewReader(`{"template":"tpl"}`)))
+		return w.Code
+	}
+	if subscribe() != 409 {
+		t.Fatal("accepted early")
+	}
+	if err := s.pay.store.update(order.ID, func(o *PayOrder) error { o.TranslationStartedAt = time.Now().Unix() - 45; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if taskStatus(t, s, "doc")["reminder_template"] != "tpl" || subscribe() != 200 || taskStatus(t, s, "doc")["reminder_enabled"] != true {
+		t.Fatal("subscription failed")
+	}
+	// No further progress polls. Archive with the pre-subscription snapshot.
+	unlock, _ := s.pay.locks.acquire(order.ID, true)
+	err := s.archivePaidResult(context.Background(), order, 0)
+	unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case user := <-sent:
+		if user != "owner" {
+			t.Fatal(user)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing notification")
+	}
+	if subscribe() != 409 {
+		t.Fatal("accepted after delivery")
+	}
+}

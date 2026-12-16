@@ -18,7 +18,7 @@ async function run() {
   let orders = [], freeOrders = false
   const api = {
     getPayConfig: async () => config,
-    getReferral: async () => ({ code: 'MINE2345', reward_points: 100, points_balance: config.points_balance || 0 }),
+    getReferral: async () => ({ code: 'MINE2345', reward_points: 50, signup_points: 30, points_balance: config.points_balance || 0 }),
     createPreparedOrder: async (token, data) => {
       created.push({ token, data })
       if (data.trial) return { order: { id: 'trial-1', engine: 'Bing', pages: 3 } }
@@ -118,7 +118,17 @@ async function run() {
   // onLoad already started loading; let the shared request finish.
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(preview.data.inviteCode, 'MINE2345')
-  assert.equal(preview.data.rewardPoints, 100)
+  assert.equal(preview.data.rewardPoints, 50)
+  const getReferral = api.getReferral
+  const legacy = { code: 'MINE2345', reward_points: 100, points_balance: 0 }
+  api.getReferral = async () => legacy
+  await preview.loadInvitation()
+  home.applyWallet(legacy)
+  for (const page of [home, preview]) {
+    assert.equal(page.data.rewardPoints, 50)
+    assert.equal(page.data.signupPoints, 30)
+  }
+  api.getReferral = getReferral
   const resultShare = preview.onShareAppMessage()
   assert.equal(resultShare.path, '/pages/index/index?ref=MINE2345')
   assert.equal(resultShare.imageUrl, '/assets/share-card.jpg')
@@ -170,7 +180,7 @@ async function run() {
   assert.equal(labels['GPT-6'], '0.4 元/页|¥4.80')
   assert.equal(Object.fromEntries(home.upgradeChoices(30).map(c => [c.engine, c.price]))['DeepSeek-V4.1-Flash'], '0.2 元/页')
   assert.ok(home.onShareAppMessage().path.endsWith('?ref=MINE2345'))
-  assert.ok(home.onShareAppMessage().title.includes('100 积分'))
+  assert.ok(home.onShareAppMessage().title.includes('30 积分'))
   home.setData({ pointsBalance: 0 })
 
   home.setData({ paymentSheet: true, pageCount: 10, engine: 'Bing' })
@@ -224,7 +234,7 @@ async function run() {
   home.setData({ upgradeOptions: [{ engine: 'GPT-5.6', scanOk: true }], paymentTotal: '0.00' })
   let ready = home.scanReadyToPay()
   assert.equal(home.data.scanDialog, true, 'A scan on a text-only engine opens the check')
-  assert.match(home.data.scanOutcome, /积分自动退回/)
+  assert.match(home.data.scanOutcome, /换用支持图片识别的引擎/)
   home.scanDialogSwitch({ currentTarget: { dataset: { engine: 'GPT-5.6' } } })
   assert.equal(await ready, false, 'Choosing the scan engine stops this payment')
   assert.equal(home.data.engine, 'GPT-5.6', 'and selects it')
@@ -234,9 +244,11 @@ async function run() {
   home.scanDialogClose()
   assert.equal(await ready, false, 'Closing the check does not pay')
   ready = home.scanReadyToPay()
-  home.scanDialogContinue()
-  assert.equal(await ready, true, 'The user may still pay with a text-only engine')
-  assert.equal(await home.scanReadyToPay(), true, 'and is asked only once for that engine')
+  assert.equal(home.data.scanDialog, true, 'Repeated attempts still require switching engines')
+  home.scanDialogClose()
+  assert.equal(await ready, false)
+  home.setData({ scanWarn: false })
+  assert.equal(await home.scanReadyToPay(), true)
   // GPT 8折 (every PDF): without a scan product, whole pages come off the bill.
   const basePrices = home.payPrices
   home.payPrices = { ...(basePrices || {}), scan_discount_percent: 0, scan_discount_cap_fen: 0 }

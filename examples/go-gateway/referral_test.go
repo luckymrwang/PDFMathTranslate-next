@@ -59,7 +59,7 @@ func TestFirstLoginRewardsAndBingPointsPurchases(t *testing.T) {
 	if err := s.pay.referrals.login("friend", view.Code, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if s.pay.referrals.credit("inviter") != 100 || s.pay.referrals.credit("friend") != 100 {
+	if s.pay.referrals.credit("inviter") != 50 || s.pay.referrals.credit("friend") != 30 {
 		t.Fatal("first login rewards missing")
 	}
 	// Credit only covers standard translation; a fully covered order needs no payment.
@@ -214,7 +214,7 @@ func TestPointsLoginDailyCapAndChinaDay(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if s.pay.referrals.credit("host") != 200 || s.pay.referrals.credit("friend") != 100 {
+	if s.pay.referrals.credit("host") != 80 || s.pay.referrals.credit("friend") != 30 {
 		t.Fatal("duplicate first login")
 	}
 	for i := 0; i < 10; i++ {
@@ -223,7 +223,7 @@ func TestPointsLoginDailyCapAndChinaDay(t *testing.T) {
 		}
 	}
 	// Only the first two new users of the day earn the inviter a bonus.
-	if s.pay.referrals.credit("host") != 100+inviteDailyLimit*pointsReward {
+	if s.pay.referrals.credit("host") != signupPointsReward+inviteDailyLimit*invitePointsReward {
 		t.Fatal("bonuses should bypass the balance cap but stop at the daily invite limit")
 	}
 	if n, err := s.pay.referrals.claimAd("host", now); n != adPointsReward || err != nil {
@@ -239,14 +239,14 @@ func TestPointsLoginDailyCapAndChinaDay(t *testing.T) {
 	if err := s.pay.referrals.login("friend0", inviter.Code, tomorrow); err != nil {
 		t.Fatal(err)
 	}
-	if s.pay.referrals.credit("host") != 100+inviteDailyLimit*pointsReward+adPointsReward-100+adPointsReward {
+	if s.pay.referrals.credit("host") != signupPointsReward+inviteDailyLimit*invitePointsReward+adPointsReward-100+adPointsReward {
 		t.Fatal("capped event replayed tomorrow")
 	}
-	if s.pay.referrals.credit("friend9") != 100 {
+	if s.pay.referrals.credit("friend9") != 30 {
 		t.Fatal("host cap incorrectly capped friend")
 	}
 	wallet, err := s.pay.referrals.wallet("host", tomorrow)
-	if err != nil || wallet["daily_earned"] != adPointsReward {
+	if err != nil || wallet["daily_earned"] != adPointsReward || wallet["signup_points"] != 30 || wallet["reward_points"] != 50 {
 		t.Fatal(wallet, err)
 	}
 }
@@ -278,14 +278,14 @@ func TestInviteLimits(t *testing.T) {
 	if got := invited(); got != inviteTotalLimit {
 		t.Fatal("invitations recorded:", got)
 	}
-	if got := r.credit("host"); got != inviteTotalLimit*pointsReward {
+	if got := r.credit("host"); got != inviteTotalLimit*invitePointsReward {
 		t.Fatal("host points:", got)
 	}
 	// Past the total limit nothing is recorded, but the new user keeps the signup bonus.
 	if err := r.login("late", host.Code, day.AddDate(0, 0, 30)); err != nil {
 		t.Fatal(err)
 	}
-	if invited() != inviteTotalLimit || r.credit("host") != inviteTotalLimit*pointsReward || r.credit("late") != pointsReward {
+	if invited() != inviteTotalLimit || r.credit("host") != inviteTotalLimit*invitePointsReward || r.credit("late") != signupPointsReward {
 		t.Fatal("over the total limit", invited(), r.credit("host"), r.credit("late"))
 	}
 	// An ignored guest is not invited later either: a repeat login is not a first login.
@@ -309,7 +309,7 @@ func TestPointsLoginRollbackAndKnownUsers(t *testing.T) {
 	if err := s.pay.referrals.login("friend", host.Code, now); err != nil {
 		t.Fatal(err)
 	}
-	if s.pay.referrals.credit("host") != 100 {
+	if s.pay.referrals.credit("host") != 50 {
 		t.Fatal("failed login consumed invitation")
 	}
 	if err := s.pay.referrals.login("known", "", now); err != nil {
@@ -318,7 +318,7 @@ func TestPointsLoginRollbackAndKnownUsers(t *testing.T) {
 	if err := s.pay.referrals.login("known", host.Code, now); err != nil {
 		t.Fatal(err)
 	}
-	if s.pay.referrals.credit("known") != 100 {
+	if s.pay.referrals.credit("known") != 30 {
 		t.Fatal("existing user invited")
 	}
 }
@@ -481,10 +481,10 @@ func TestPointsBalanceCapAndFullClaimRetry(t *testing.T) {
 	if err := r.login("friend-cap", host.Code, now); err != nil {
 		t.Fatal(err)
 	}
-	if r.credit("owner") != pointsBalanceLimit+pointsReward || r.credit("friend-cap") != 100 {
+	if r.credit("owner") != pointsBalanceLimit+invitePointsReward || r.credit("friend-cap") != 30 {
 		t.Fatal("invitation bonus should bypass the cap")
 	}
-	if _, err := r.reserve("owner", 100); err != nil {
+	if _, err := r.reserve("owner", invitePointsReward); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.login("friend-cap", host.Code, now.Add(24*time.Hour)); err != nil {
@@ -535,4 +535,35 @@ func TestAdPointsDailyViewsAndCaps(t *testing.T) {
 	if wallet, err := r.wallet("full", now); err != nil || wallet["ad_views"] != 1 {
 		t.Fatal(wallet, err)
 	}
+}
+
+func TestFirstAdFollowsLifetimeRewards(t *testing.T) {
+	r := testPayServer(t).pay.referrals
+	now := time.Now()
+	check := func(user string, at time.Time, first bool, today int) {
+		t.Helper()
+		w, err := r.wallet(user, at)
+		if err != nil || w["first_ad"] != first || w["ad_views"] != today || w["ad_reward"] != 10 {
+			t.Fatal(w, err)
+		}
+	}
+	if err := r.login("viewer", "", now); err != nil {
+		t.Fatal(err)
+	}
+	check("viewer", now, true, 0)
+	for i := 1; i <= 2; i++ {
+		if n, err := r.claimAd("viewer", now); err != nil || n != 10 {
+			t.Fatal(n, err)
+		}
+		check("viewer", now, false, i)
+	}
+	check("viewer", now.Add(24*time.Hour), false, 0)
+	check("another", now, true, 0)
+	if err := r.restore("another", pointsBalanceLimit); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := r.claimAd("another", now); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+	check("another", now, true, 0)
 }

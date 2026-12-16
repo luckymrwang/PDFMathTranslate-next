@@ -446,6 +446,7 @@ func (s *Server) archivePaidResult(ctx context.Context, order PayOrder, untransl
 	if err != nil {
 		return err
 	}
+	s.notifyTranslationReady(order.ID)
 	if err := s.uploadArchived(ctx, order.ID); err != nil {
 		log.Printf("result upload to object storage deferred (order=%s): %v", order.ID, err)
 	}
@@ -565,6 +566,8 @@ func (s *Server) handlePaidTask(w http.ResponseWriter, r *http.Request, order Pa
 		return true
 	}
 	switch {
+	case r.Method == http.MethodPost && sub == "reminder":
+		s.subscribeScan(w, r, order)
 	case r.Method == http.MethodDelete && sub == "":
 		writeError(w, http.StatusConflict, "已支付的翻译任务不可取消")
 	case r.Method == http.MethodGet && sub == "":
@@ -650,9 +653,14 @@ func (s *Server) writePaidStatus(w http.ResponseWriter, r *http.Request, order P
 			log.Printf("paid translation delivery pending (order=%s): %v", order.ID, err)
 		}
 	}()
+	writeProgress := func(out map[string]any) {
+		out["reminder_template"] = s.scanTemplate(order, time.Now().Unix())
+		out["reminder_enabled"] = order.ScanReminder != ""
+		writeJSON(w, http.StatusOK, out)
+	}
 	recovering := map[string]any{"id": taskID, "state": "queued", "stage": "正在恢复翻译任务", "progress": 0.0}
 	if order.TaskID == "" {
-		writeJSON(w, http.StatusOK, recovering)
+		writeProgress(recovering)
 		return
 	}
 	// Fail fast so the client sees an error instead of its own request timeout.
@@ -670,11 +678,11 @@ func (s *Server) writePaidStatus(w http.ResponseWriter, r *http.Request, order P
 		switch status["state"] {
 		case "queued", "running":
 			status["id"] = taskID
-			writeJSON(w, http.StatusOK, status)
+			writeProgress(status)
 			return
 		case "finished":
 			// Report completion only after the result is durably archived.
-			writeJSON(w, http.StatusOK, map[string]any{"id": taskID, "state": "running",
+			writeProgress(map[string]any{"id": taskID, "state": "running",
 				"stage": "正在保存翻译结果", "progress": 99.0})
 			return
 		}
@@ -683,7 +691,7 @@ func (s *Server) writePaidStatus(w http.ResponseWriter, r *http.Request, order P
 		writeError(w, http.StatusBadGateway, "translation service unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, recovering)
+	writeProgress(recovering)
 }
 
 func (s *Server) writePaidResult(w http.ResponseWriter, r *http.Request, order PayOrder) {

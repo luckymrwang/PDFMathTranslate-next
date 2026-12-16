@@ -213,11 +213,13 @@ type PayOrder struct {
 	// ScanWorker routes the order to the Mac scan worker instead of the Python API.
 	// ScanLease is when the worker's claim expires (0 while waiting); ScanStage and
 	// ScanProgress mirror the worker's progress for the client.
-	ScanWorker   bool
-	ScanQueuedAt int64
-	ScanLease    int64
-	ScanStage    string
-	ScanProgress float64
+	TranslationStartedAt int64
+	ScanReminder         string // Stored under the original key for existing subscriptions.
+	ScanWorker           bool
+	ScanQueuedAt         int64
+	ScanLease            int64
+	ScanStage            string
+	ScanProgress         float64
 	// ScanHeld keeps a finished result undelivered for operator review (too many
 	// pages failed quality control); ScanReport is the worker's quality report.
 	ScanTimeouts int // leases that expired (worker died mid-order)

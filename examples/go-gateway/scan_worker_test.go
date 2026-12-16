@@ -534,3 +534,100 @@ func TestScanDeliveredAlertOnlyCallsLargeOrdersReviewed(t *testing.T) {
 		}
 	}
 }
+
+func TestScanReminder(t *testing.T) {
+	t.Setenv("SCAN_WORKER_TOKEN", testScanToken)
+	t.Setenv("WECHAT_SCAN_TEMPLATE_ID", "template")
+	s := testPayServer(t)
+	sent := make(chan string, 2)
+	wx := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/wxaapi/newtmpl/gettemplate" {
+			fmt.Fprint(w, `{"errcode":0,"data":[{"priTmplId":"template","type":2,"content":"文档名字:{{thing7.DATA}}\n翻译状态:{{phrase2.DATA}}\n时间:{{time3.DATA}}\n备注:{{thing4.DATA}}"}]}`)
+			return
+		}
+		var msg struct {
+			Data     map[string]map[string]string `json:"data"`
+			User     string                       `json:"touser"`
+			Template string                       `json:"template_id"`
+		}
+		json.NewDecoder(r.Body).Decode(&msg)
+		if msg.Data["thing7"]["value"] != "scan.pdf" || msg.Data["phrase2"]["value"] != "翻译完成" || msg.Data["time3"]["value"] == "" || msg.Data["thing4"]["value"] == "" {
+			t.Error("missing message fields")
+		}
+		if r.URL.Path != "/cgi-bin/message/subscribe/send" || msg.Template != "template" {
+			t.Error("unexpected message")
+		}
+		fmt.Fprint(w, `{"errcode":0}`)
+		sent <- msg.User
+	}))
+	defer wx.Close()
+	s.pay.client = &XPayClient{BaseURL: wx.URL, HTTP: wx.Client(), token: "token", expires: time.Now().Add(time.Hour)}
+	m, err := s.pay.client.loadScanMessage("template")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.scanMessage.Store(m)
+	order := scanOrderFixture(t, s, "GPT-5.6", "both")
+	id, err := s.startPaidOrder(context.Background(), order.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscribe := func(owner string) int {
+		w := httptest.NewRecorder()
+		s.handleTranslateTask(w, ownRequest("POST", "/api/translate/"+id+"/reminder", owner, strings.NewReader(`{"template":"template"}`)))
+		return w.Code
+	}
+	if taskStatus(t, s, id)["reminder_template"] != "" || subscribe("owner") != 409 {
+		t.Fatal("reminder available too early")
+	}
+	if err := s.pay.store.update(order.ID, func(o *PayOrder) error { o.ScanQueuedAt -= 60; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if taskStatus(t, s, id)["reminder_template"] != "template" {
+		t.Fatal("missing reminder after delay")
+	}
+	if subscribe("other") != 404 || subscribe("owner") != 200 || taskStatus(t, s, id)["reminder_enabled"] != true {
+		t.Fatal("subscription failed")
+	}
+	workerCall(s, "POST", "/worker/scan/claim", nil, "")
+	body, ct := pdfUpload(t, map[string]string{"mono": "%PDF-mono", "dual": "%PDF-dual"})
+	if w := workerCall(s, "POST", "/worker/scan/"+order.ID+"/result", body, ct); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	select {
+	case user := <-sent:
+		if user != "owner" {
+			t.Fatal(user)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing notification")
+	}
+	if subscribe("owner") != 409 {
+		t.Fatal("accepted after delivery")
+	}
+}
+
+func TestScanReminderDelay(t *testing.T) {
+	s := new(Server)
+	s.scanMessage.Store(&scanMessage{id: "tpl"})
+	order := PayOrder{State: "submitted", ScanWorker: true, Scanned: true, ScanQueuedAt: 100}
+	if s.scanTemplate(order, 159) != "" || s.scanTemplate(order, 160) != "tpl" {
+		t.Fatal("scan delay")
+	}
+	order.ScanWorker = false
+	order.TranslationStartedAt = 100
+	if s.scanTemplate(order, 145) != "" || s.scanTemplate(order, 160) != "tpl" {
+		t.Fatal("scan on regular worker")
+	}
+	order.Scanned = false
+	for _, trial := range []bool{false, true} {
+		order.Trial = trial
+		if s.scanTemplate(order, 144) != "" || s.scanTemplate(order, 145) != "tpl" {
+			t.Fatal("ordinary delay")
+		}
+	}
+	order.Delivery = "failed"
+	if s.scanTemplate(order, 160) != "" {
+		t.Fatal("failed order reminder")
+	}
+}

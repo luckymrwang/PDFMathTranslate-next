@@ -689,6 +689,9 @@ func (s *Server) submitPaidOrder(ctx context.Context, order PayOrder) (string, e
 		}
 		current.State = "submitted"
 		current.TaskID = result.ID
+		if current.TranslationStartedAt == 0 {
+			current.TranslationStartedAt = time.Now().Unix()
+		}
 		return nil
 	})
 	if err != nil {

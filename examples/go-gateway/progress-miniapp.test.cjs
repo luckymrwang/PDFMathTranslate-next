@@ -6,9 +6,9 @@ const vm = require('node:vm')
 const root = process.argv[2]
 assert.ok(root, 'Provide the miniapp directory')
 
-function harness(getStatus) {
+function harness(getStatus, wx = {}, subscribeScan) {
   let page, timer, starts = 0
-  const api = { getStatus, startPayTranslation: async () => { starts++; return { id: 'task' } } }
+  const api = { getStatus, subscribeScan, startPayTranslation: async () => { starts++; return { id: 'task' } } }
   vm.runInNewContext(fs.readFileSync(path.join(root, 'pages/progress/progress.js'), 'utf8'), {
     require: name => {
       if (name.includes('api')) return api
@@ -18,7 +18,7 @@ function harness(getStatus) {
     Page: value => { page = value },
     setTimeout: (fn, delay) => { timer = { fn, delay }; return 1 },
     clearTimeout: () => { timer = null }, clearInterval() {},
-    wx: {},
+    wx,
   })
   page.setData = values => Object.assign(page.data, values)
   Object.assign(page, { alive: true, visible: true, job: { id: 'task', orderID: 'existing-order' } })
@@ -27,6 +27,27 @@ function harness(getStatus) {
 }
 
 async function run() {
+  let consent = 'reject', subscriptions = 0, template = ''
+  const reminder = harness(async () => ({ state: 'running', progress: 50, reminder_template: template }), {
+    requestSubscribeMessage: async () => ({ tpl: consent }), showToast() {},
+  }, async () => { subscriptions++ }).page
+  await reminder.fetchStatus()
+  assert.equal(reminder.data.reminderTemplate, '')
+  reminder.onHide()
+  template = 'tpl'
+  reminder.onShow()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(reminder.data.reminderTemplate, 'tpl')
+  await reminder.enableReminder()
+  assert.equal(subscriptions, 0)
+  consent = 'accept'
+  await Promise.all([reminder.enableReminder(), reminder.enableReminder()])
+  assert.equal(subscriptions, 1)
+  assert.equal(reminder.visible, true)
+  assert.equal(reminder.alive, true)
+  await reminder.fetchStatus()
+  assert.equal(reminder.data.reminderEnabled, true)
+  assert.equal(reminder.data.progress, 50)
   let fail = true
   const h = harness(async () => {
     if (fail) throw { errMsg: 'request:fail timeout' }

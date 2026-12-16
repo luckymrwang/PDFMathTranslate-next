@@ -212,7 +212,8 @@ func logReferral(action, orderID string, err error) {
 const pointsPerPage = 10
 const dailyPointsLimit = 100
 const pointsBalanceLimit = 100
-const pointsReward = 100
+const signupPointsReward = 30
+const invitePointsReward = 50
 
 // An inviter earns the invitation bonus for at most this many new users per day and
 // this many in total. Past either limit the invitation is not recorded at all: the
@@ -220,7 +221,7 @@ const pointsReward = 100
 const inviteDailyLimit = 2
 const inviteTotalLimit = 10
 
-// Rewarded video ads and invitations are the ways to earn points; they share a
+// Rewarded video ads are subject to the
 // daily cap and the balance cap. WeChat offers no server-side proof that an ad was watched,
 // so the per-day count is the only limit a scripted client cannot bypass.
 const adPointsReward = 10
@@ -315,7 +316,7 @@ func (s *ReferralStore) login(owner, ref string, now time.Time) error {
 		return err
 	}
 	if n == 1 {
-		if _, err := earnPointsTx(tx, owner, "signup:"+owner, pointsDay(now), "signup", pointsReward); err != nil {
+		if _, err := earnPointsTx(tx, owner, "signup:"+owner, pointsDay(now), "signup", signupPointsReward); err != nil {
 			return err
 		}
 	}
@@ -341,7 +342,7 @@ func (s *ReferralStore) login(owner, ref string, now time.Time) error {
 			if _, err = tx.Exec("INSERT INTO referral_rewards(inviter,invitee) VALUES(?,?)", inviter, owner); err != nil {
 				return err
 			}
-			if _, err = earnPointsTx(tx, inviter, "invite:"+owner+":"+inviter, pointsDay(now), "invite", pointsReward); err != nil {
+			if _, err = earnPointsTx(tx, inviter, "invite:"+owner+":"+inviter, pointsDay(now), "invite", invitePointsReward); err != nil {
 				return err
 			}
 		}
@@ -394,11 +395,15 @@ func (s *ReferralStore) wallet(owner string, now time.Time) (map[string]any, err
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	adViews, err := adViewsTx(tx, owner, pointsDay(now))
+	// Only successful rewards consume the first video, across all days and devices.
+	var adViews int
+	var firstAd bool
+	err = tx.QueryRow(`SELECT count(CASE WHEN day=? THEN 1 END), count(*)=0
+		FROM points_ledger WHERE openid=? AND kind='ad'`, pointsDay(now), owner).Scan(&adViews, &firstAd)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ad_reward": adPointsReward, "ad_limit": adDailyLimit, "ad_views": adViews, "points_balance": user.Credit, "bonus_points_balance": bonus, "points_balance_limit": pointsBalanceLimit, "daily_earned": earned, "daily_limit": dailyPointsLimit, "reward_points": pointsReward, "points_per_page": pointsPerPage, "engine_points_per_page": enginePointsPerPage, "points_enabled": true}, tx.Commit()
+	return map[string]any{"ad_reward": adPointsReward, "ad_limit": adDailyLimit, "ad_views": adViews, "first_ad": firstAd, "points_balance": user.Credit, "bonus_points_balance": bonus, "points_balance_limit": pointsBalanceLimit, "daily_earned": earned, "daily_limit": dailyPointsLimit, "reward_points": invitePointsReward, "signup_points": signupPointsReward, "points_per_page": pointsPerPage, "engine_points_per_page": enginePointsPerPage, "points_enabled": true}, tx.Commit()
 }
 func (s *Server) handlePointsAd(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {

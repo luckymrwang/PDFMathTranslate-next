@@ -16,13 +16,14 @@ import (
 
 // Server holds the gateway dependencies.
 type Server struct {
-	prepared preparedFiles
-	cfg      *Config
-	wx       *WeChatClient
-	pdf2zh   *Pdf2zhClient
-	tasks    *taskRegistry
-	storage  *S3Client // nil when object storage is not configured
-	pay      *PayService
+	scanMessage atomic.Pointer[scanMessage]
+	prepared    preparedFiles
+	cfg         *Config
+	wx          *WeChatClient
+	pdf2zh      *Pdf2zhClient
+	tasks       *taskRegistry
+	storage     *S3Client // nil when object storage is not configured
+	pay         *PayService
 	// scanPoll is the last time the Mac scan worker polled, scanDue when it promised to
 	// poll again; scanAlert throttles offline alerts. scanSig wakes long polls and
 	// scanReminded throttles reminders about orders held for review.
@@ -70,6 +71,7 @@ func main() {
 				srv.tasks.set(order.TaskID, order.OpenID)
 			}
 		}
+		go srv.initScanReminder()
 		go srv.runPayReconciliation(context.Background())
 		log.Printf("order service enabled (payment=%t, points=%t, durable order store)", payConfig.Enabled, true)
 	}

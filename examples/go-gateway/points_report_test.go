@@ -57,7 +57,7 @@ func TestDailyReportCarriesThePointsDigest(t *testing.T) {
 	title, body := s.dailyReport(time.Now())
 	if !strings.Contains(body, "💰 纯积分交付（昨日）") || !strings.Contains(body, "1 位用户，1 单，扣积分 4 页") ||
 		!strings.Contains(body, "论文.pdf") || !strings.Contains(body, "results/user-a/｜Tpoints-mono.pdf, Tpoints-dual.pdf") ||
-		strings.Contains(body, "user-a") {
+		strings.Contains(strings.ReplaceAll(body, "results/user-a/", ""), "user-a") {
 		t.Fatalf("daily report lacks the points digest: %s\n%s", title, body)
 	}
 	if len(notifyPrefix+title+"\n"+body) > maxBotTextBytes {

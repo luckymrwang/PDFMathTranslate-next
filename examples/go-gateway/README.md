@@ -192,13 +192,15 @@ wx.uploadFile({
 
 积分服务始终启用并使用 SQLite 持久化；现金支付由 `VIRTUALPAY_ENABLED` 单独控制。
 `POST /api/login` 接收 `code` 和可选的 `ref`，微信校验成功后的首次持久化登录绑定邀请。
-新用户首次登录获 100 积分。通过有效邀请码注册时，邀请人另获 100 积分。邀请人每天最多因 2 位新用户获奖，累计最多 10 位；超出后不记录该邀请关系（新用户的注册奖励照发，邀请人不获积分）。两类奖励均独立于日常积分上限。
+新用户首次登录获 30 积分。通过有效邀请码注册时，邀请人另获 50 积分。邀请人每天最多因 2 位新用户获奖，累计最多 10 位；超出后不记录该邀请关系（新用户的注册奖励照发，邀请人不获积分）。两类奖励均独立于日常积分上限。
+钱包字段 `first_ad` 表示该用户从未成功领取过广告奖励。小程序首次使用 15 秒广告位，之后使用 30 秒广告位，跨天不重置。先部署网关，再发布小程序。
+
 没有每日登录领取；`POST /pay/points/ad` 在用户看完激励视频后发放最多 10 积分，每人每天最多 5 次。
-广告积分和邀请奖励共享北京时间自然日 100 积分获取上限及 100 积分余额上限。历史余额及退款保留，余额已满或达到每日上限时，观看不消耗机会。响应的 `awarded` 是实际发放数。
+广告积分受限于北京时间自然日 100 积分获取上限及 100 积分余额上限。历史余额及退款保留，余额已满或达到每日上限时，观看不消耗机会。响应的 `awarded` 是实际发放数。
 微信激励视频没有服务端回调，接口只能靠每日次数防刷。响应字段同 `GET /pay/referral`。
 
 `GET /pay/referral` 和 `GET /pay/config` 返回 `points_balance`（总可用积分）、`bonus_points_balance`（奖励积分）、`points_balance_limit`（日常积分余额上限）、`daily_earned`、
-`daily_limit`、`reward_points`、`points_per_page`、
+`daily_limit`、`reward_points`（邀请人）、`signup_points`（新用户）、`points_per_page`、
 `engine_points_per_page`、`points_enabled`、`ad_reward`、`ad_limit`、`ad_views`；前者另有 `code`/`invited`，后者的 `enabled` 只代表现金支付。
 这些路由均需 Bearer 鉴权。
 
@@ -240,3 +242,9 @@ node virtualpay-miniapp.test.cjs /Users/sino/Documents/www/bucket/wxapp/pdftrans
 ```
 
 Python 支付接口测试在项目根目录使用已安装项目依赖的环境运行：`python -m unittest discover -s tests -p test_virtualpay_api.py -v`。测试均使用本地模拟，不进行真实支付。
+
+### 翻译完成提醒
+
+默认 AppID 使用已配置的「全文翻译结果通知」一次性模板。可通过 `WECHAT_SCAN_TEMPLATE_ID` 覆盖，显式设为空字符串可关闭。其他 AppID 需单独配置。网关启动后从微信读取文档名字、翻译状态、时间、备注的字段编码，验证成功后记录 `scan reminder template ready`。验证失败时隐藏入口，每 5 分钟重试。时间采用北京时间。
+
+所有翻译订单（含试译和积分订单）按首次提交时间计时。普通文档满 45 秒、扫描件满 60 秒后，首次进度刷新时显示提醒入口。重新进入页面及自动重试不重置计时。用户授权后按订单保存，交付（包括复核放行）时尝试发送一次，点击消息进入订单中心。发送失败只记录日志，不影响下载。
