@@ -398,6 +398,17 @@ class ScanWorkerTest(unittest.TestCase):
         (work / "cache").mkdir(parents=True)
         return scan_pipeline.Job(source=work / "src.pdf", workdir=work, shared_cache=shared)
 
+    def test_local_cache_requires_matching_ordered_ocr_lines(self):
+        job = self._job("resume")
+        original = self._page_pdf(self.root / "original.pdf", ["First line", "Second line"])
+        revised = self._page_pdf(self.root / "revised.pdf", ["Second line", "First line"])
+        answer = {"groups": [{"ids": [0, 1], "tr": "两行正文"}], "keep": []}
+        (job.workdir / "cache" / "0001.json").write_text(json.dumps(answer))
+        client, calls = self._model([answer, answer])
+        for source, expected in [(original, 1), (original, 1), (revised, 2)]:
+            self.assertEqual(scan_pipeline.translate_page(job, client, source, source, 0), answer)
+            self.assertEqual(len(calls), expected)
+
     def test_same_page_is_translated_once_across_orders(self):
         pdf = self._page_pdf(self.root / "page.pdf", ["Hello world again", "Second line here"])
         shared = self.root / "_shared"
@@ -1004,6 +1015,24 @@ class ScanWorkerTest(unittest.TestCase):
         self.assertTrue(any(box.contains(source) for box in covered),
                         "a narrow text frame must not leave the right half of the source line visible")
 
+    def test_both_paragraphs_render_after_removing_crossing_ocr_box(self):
+        if not (scan_pipeline.FONT_DIR / "SourceHanSansCN-Regular.ttf").exists():
+            self.skipTest("Source Han fonts not installed")
+        rectangle = scan_pipeline.pymupdf.Rect
+        rows = [{"bbox": rectangle(40, top, 350, top + 12), "text": "Ordinary paragraph text"}
+                for top in (40, 54, 68, 82)]
+        phantom = {"bbox": rectangle(220, 40, 350, 94), "text": "a number of judge As sum-"}
+        result = {"groups": [{"ids": [0, 1], "tr": "第一段正文"}, {"ids": [2, 3], "tr": "第二段正文"}]}
+        archive = scan_pipeline.pymupdf.Archive(str(scan_pipeline.FONT_DIR))
+        with scan_pipeline.pymupdf.open() as doc:
+            doc.new_page(width=400, height=200)
+            lines = scan_pipeline._drop_ocr_artifacts([*rows, phantom])
+            rendered, info = scan_pipeline.render_translation(doc, 0, lines, result, archive, "SourceHanSansCN")
+            with rendered:
+                self.assertEqual(len(info), 2)
+                for group in result["groups"]:
+                    self.assertIn(group["tr"], rendered[0].get_text())
+
     def test_vertical_groups_are_written_as_columns(self):
         if not (scan_pipeline.FONT_DIR / "SourceHanSansCN-Regular.ttf").exists():
             self.skipTest("Source Han fonts not installed")
@@ -1192,6 +1221,39 @@ class NormalizeTechnicalTest(unittest.TestCase):
         self.assertTrue(scan_pipeline._overlaps(tess, apple))
         self.assertFalse(scan_pipeline._overlaps(Rect(571, 152, 615, 160), apple), "the next row is not a duplicate")
         self.assertFalse(scan_pipeline._overlaps(Rect(660, 133, 700, 141), apple), "another column is not either")
+
+    def test_backup_ocr_does_not_turn_an_apple_filtered_annotation_into_gibberish_lines(self):
+        body = [(40 + 12 * n, f"Line {n} of the paragraph text here") for n in range(6)]
+        annotation = (40 + 12 * 6, "a b c d e f g h i j k l")
+        gibberish = (40 + 12 * 6, "THe, IOS 62 HARI SIME: IZRIRETAD BASRA")
+        (_a, apple), (_t, tess) = self._pages(body + [annotation], body + [gibberish])
+        texts = [l["text"] for l in scan_pipeline.ocr_lines(apple, tess)]
+        self.assertIn("Line 0 of the paragraph text here", texts)
+        self.assertFalse(any("IZRIRETAD" in t for t in texts), texts)
+
+    def test_number_only_apple_line_allows_backup_body(self):
+        body = [(40 + 16 * index, "Normal body text") for index in range(6)]
+        sentence = "8. In particular, the ICJ read into them"
+        (_, apple), (_, backup) = self._pages(body + [(136, "8.")], body + [(136, sentence)])
+        self.assertIn(sentence, [line["text"] for line in scan_pipeline.ocr_lines(apple, backup)])
+
+    def test_tall_text_survives_same_row_fragments_and_special_layouts(self):
+        rectangle = scan_pipeline.pymupdf.Rect
+        rows = [{"bbox": rectangle(30, top, 300, top + 10), "text": "Body text"} for top in (40, 60, 90, 110)]
+        for text, box in [("竖排文字", rectangle(40, 35, 50, 75)), ("E = mc²", rectangle(40, 35, 150, 75)),
+                          ("Large heading", rectangle(30, 32, 300, 52))]:
+            candidate = {"text": text, "bbox": box}
+            fragment = {"text": "Part", "bbox": rectangle(80, 40, 110, 50)}
+            self.assertIn(candidate, scan_pipeline._drop_ocr_artifacts([*rows, fragment, candidate]))
+
+    def test_tall_apple_ocr_line_across_several_rows_is_dropped(self):
+        Rect = scan_pipeline.pymupdf.Rect  # noqa: N806 - reads like the class
+        body = [{"bbox": Rect(50, 70 + 14 * n, 500, 82 + 14 * n), "text": f"Row {n}"} for n in range(4)]
+        phantom = {"bbox": Rect(350, 68, 500, 120), "text": "« a number of judge As sum-"}
+        kept = scan_pipeline._drop_ocr_artifacts(body + [phantom])
+        self.assertEqual([l["text"] for l in kept], [l["text"] for l in body])
+        heading = {"bbox": Rect(50, 150, 300, 171), "text": "A large heading on its own"}
+        self.assertIn(heading, scan_pipeline._drop_ocr_artifacts(body + [heading]))
 
 
 if __name__ == "__main__":
