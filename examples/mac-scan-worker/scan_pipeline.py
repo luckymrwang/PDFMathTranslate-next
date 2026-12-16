@@ -334,7 +334,7 @@ _CITATION_FRAGMENT = re.compile(r"[([]?\s*(?:19|20)\d{2}[a-z]?(?:\s*[)\].,;:?])*
 _SHORT_WORD = re.compile(r"[^\W\d_]{1,2}[.,;:!?)]?")
 
 
-def _page_lines(page: pymupdf.Page) -> list[dict]:
+def _page_lines(page: pymupdf.Page, annotations: list | None = None) -> list[dict]:
     lines = []
     for block in page.get_text("dict")["blocks"]:
         for line in block.get("lines", []):
@@ -344,23 +344,9 @@ def _page_lines(page: pymupdf.Page) -> list[dict]:
                 # OCR writes one span per word: keep their boxes to trim the cover later.
                 words = [(s["text"].strip(), pymupdf.Rect(s["bbox"])) for s in line["spans"] if s["text"].strip()]
                 lines.append({"bbox": pymupdf.Rect(line["bbox"]), "text": text, "words": words})
+            elif annotations is not None and _letters(text) >= 4:
+                annotations.append(pymupdf.Rect(line["bbox"]))
     return lines
-
-
-def _raw_page_boxes(page: pymupdf.Page) -> list[pymupdf.Rect]:
-    """Every text line box on an OCR page, including lines _page_lines drops.
-
-    Backup OCR must not add a line Apple OCR already saw: an annotation in another
-    script is filtered out of _page_lines by design, but Tesseract still reads the
-    same pixels as gibberish and would turn one annotated line into extra text lines
-    that overlap the neighbouring paragraphs.
-    """
-    boxes = []
-    for block in page.get_text("dict")["blocks"]:
-        for line in block.get("lines", []):
-            if "".join(s["text"] for s in line["spans"]).strip():
-                boxes.append(pymupdf.Rect(line["bbox"]))
-    return boxes
 
 
 # OCR misreads of engineering drawings. Apple OCR turns the diameter sign into a digit
@@ -462,18 +448,22 @@ def _drop_ocr_artifacts(lines: list[dict]) -> list[dict]:
     kept = []
     for line in lines:
         box = line["bbox"]
-        collisions = 0
+        if box.height < 1.5 * typical or _vertical(line) or re.search(r"[=∑∫√±×÷≤≥≈]", line["text"]):
+            kept.append(line)
+            continue
+        centres = []
         for other in lines:
             if other is line:
                 continue
             other_box = other["bbox"]
+            if other_box.height >= 1.5 * typical or _vertical(other):
+                continue
             x = min(box.x1, other_box.x1) - max(box.x0, other_box.x0)
             y = min(box.y1, other_box.y1) - max(box.y0, other_box.y0)
             if x >= 0.5 * min(box.width, other_box.width) and y >= 0.5 * min(box.height, other_box.height):
-                collisions += 1
-        if collisions >= 2 and box.height >= 1.5 * typical:
-            continue
-        kept.append(line)
+                centres.append((other_box.y0 + other_box.y1) / 2)
+        if not centres or max(centres) - min(centres) < 0.8 * typical:
+            kept.append(line)
     return kept
 
 
@@ -699,7 +689,8 @@ def ocr_lines(page: pymupdf.Page, backup: pymupdf.Page | None = None) -> list[di
     then stays untranslated and uncovered. Tesseract lines that overlap no Apple line
     fill those holes; the vision model corrects their text from the image.
     """
-    lines = _page_lines(page)
+    annotations = []
+    lines = _page_lines(page, annotations)
     if not lines:
         lines = _blank_lines(page)  # Apple OCR skipped the page; read from a crop instead
     backup_lines = _page_lines(backup) if backup is not None else []
@@ -707,7 +698,7 @@ def ocr_lines(page: pymupdf.Page, backup: pymupdf.Page | None = None) -> list[di
     gutter = _gutter(lines) or _gutter(backup_lines)
     lines = _drop_ocr_artifacts(_split_at_gutter(lines, gutter, page))
     if backup is not None:
-        occupied = [l["bbox"] for l in lines] + _raw_page_boxes(page)
+        occupied = [l["bbox"] for l in lines] + annotations
         typical = statistics.median(l["bbox"].height for l in lines) if len(lines) >= 5 else None
         cells = [cell for l in _split_at_gutter(backup_lines, gutter, backup)
                  for cell in _split_cells(l)]
@@ -1015,7 +1006,14 @@ def translate_page(job: Job, client, upright_path: Path, ocr_path: Path, index: 
             cache.unlink()  # damaged by a power cut: translate the page again
     with pymupdf.open(ocr_path) as ocr:
         lines = ocr_lines(ocr[index], _backup_page(tess, index))
-    if cached is not None and not any(
+    signature = hashlib.sha256(json.dumps([
+        (line["text"], list(line["bbox"])) for line in lines
+    ], ensure_ascii=False).encode()).hexdigest()
+
+    def save_local(result):
+        write_atomic(cache, json.dumps({**result, "ocr_signature": signature}, ensure_ascii=False))
+
+    if cached is not None and cached.pop("ocr_signature", None) == signature and not any(
             _spans_columns(lines, [i for i in g["ids"] if 0 <= i < len(lines)]) for g in cached["groups"]):
         return cached
     if not lines:
@@ -1029,7 +1027,7 @@ def translate_page(job: Job, client, upright_path: Path, ocr_path: Path, index: 
         # A redo after a failed quality check must not get the rejected answer back.
         cached = None if feedback else _read_shared(shared)
         if cached is not None:
-            write_atomic(cache, json.dumps(cached, ensure_ascii=False))
+            save_local(cached)
             return cached
         redo = ""
         if feedback:
@@ -1087,7 +1085,7 @@ def translate_page(job: Job, client, upright_path: Path, ocr_path: Path, index: 
         _restore_tail_citations(lines, result)
         _cleanup_translation(job, client, page, image, lines, groups, index)
         _write_shared(shared, result)
-    write_atomic(cache, json.dumps(result, ensure_ascii=False))
+    save_local(result)
     return result
 
 
