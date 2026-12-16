@@ -38,10 +38,13 @@ async function test() {
   assert.equal(await preview.play(), true)
   wallet.ad_views = 0
   assert.equal(await home.play(), true)
-  assert.deepEqual(shown.slice(4), Array(2).fill('adunit-3393a9571b328cf6'))
+  wallet.ad_views = 1
+  assert.equal(await home.play(), true)
+  assert.deepEqual(shown.slice(4), [units.repeat, units.first, units.repeat])
+  assert.equal(units.repeat, 'adunit-3393a9571b328cf6')
   wallet.ad_views = 5
   await assert.rejects(home.play())
-  assert.equal(shown.length, 6)
+  assert.equal(shown.length, 7)
   home.destroy()
   preview.destroy()
 }
