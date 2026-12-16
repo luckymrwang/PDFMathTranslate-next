@@ -4,7 +4,7 @@
 # Images are built and pushed by GitHub Actions (.github/workflows/docker-publish.yml)
 # on every push to main; the build: sections below are only for local experiments.
 #
-# Both containers use host networking: the gateway listens on host :8080
+# Both containers use host networking: the gateway binds 127.0.0.1:8080
 # (the host reverse proxy terminates TLS in front of it, unchanged), and the
 # API binds 127.0.0.1:11008 so only the gateway can reach it — the same
 # network topology as the previous bare-process deploy.
@@ -50,14 +50,14 @@ services:
       context: ../examples/go-gateway
     image: luckymrwang/go-gateway:latest
     restart: unless-stopped
-    network_mode: host   # listens on host :8080 directly; no ports mapping
+    network_mode: host   # binds 127.0.0.1:8080 (loopback only); no ports mapping
     env_file:
       - ../examples/go-gateway/.env   # secrets; gitignored, lives on the server
     environment:   # compose precedence: these override env_file
       PDF2ZH_API_URL: http://127.0.0.1:11008
       VIRTUALPAY_DATA_DIR: /data
       # Keep in sync with the gateway Dockerfile HEALTHCHECK port.
-      GATEWAY_ADDR: ":8080"
+      GATEWAY_ADDR: "127.0.0.1:8080"
     volumes:
       # Bind mount of the pre-existing order store (root-owned on the host);
       # existing orders survive the migration from the bare-process deploy.
