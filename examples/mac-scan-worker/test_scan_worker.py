@@ -1193,6 +1193,24 @@ class NormalizeTechnicalTest(unittest.TestCase):
         self.assertFalse(scan_pipeline._overlaps(Rect(571, 152, 615, 160), apple), "the next row is not a duplicate")
         self.assertFalse(scan_pipeline._overlaps(Rect(660, 133, 700, 141), apple), "another column is not either")
 
+    def test_backup_ocr_does_not_turn_an_apple_filtered_annotation_into_gibberish_lines(self):
+        body = [(40 + 12 * n, f"Line {n} of the paragraph text here") for n in range(6)]
+        annotation = (40 + 12 * 6, "a b c d e f g h i j k l")
+        gibberish = (40 + 12 * 6, "THe, IOS 62 HARI SIME: IZRIRETAD BASRA")
+        (_a, apple), (_t, tess) = self._pages(body + [annotation], body + [gibberish])
+        texts = [l["text"] for l in scan_pipeline.ocr_lines(apple, tess)]
+        self.assertIn("Line 0 of the paragraph text here", texts)
+        self.assertFalse(any("IZRIRETAD" in t for t in texts), texts)
+
+    def test_tall_apple_ocr_line_across_several_rows_is_dropped(self):
+        Rect = scan_pipeline.pymupdf.Rect  # noqa: N806 - reads like the class
+        body = [{"bbox": Rect(50, 70 + 14 * n, 500, 82 + 14 * n), "text": f"Row {n}"} for n in range(4)]
+        phantom = {"bbox": Rect(350, 68, 500, 120), "text": "« a number of judge As sum-"}
+        kept = scan_pipeline._drop_ocr_artifacts(body + [phantom])
+        self.assertEqual([l["text"] for l in kept], [l["text"] for l in body])
+        heading = {"bbox": Rect(50, 150, 300, 171), "text": "A large heading on its own"}
+        self.assertIn(heading, scan_pipeline._drop_ocr_artifacts(body + [heading]))
+
 
 if __name__ == "__main__":
     unittest.main()

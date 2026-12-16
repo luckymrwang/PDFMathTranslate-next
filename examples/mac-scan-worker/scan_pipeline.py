@@ -347,6 +347,22 @@ def _page_lines(page: pymupdf.Page) -> list[dict]:
     return lines
 
 
+def _raw_page_boxes(page: pymupdf.Page) -> list[pymupdf.Rect]:
+    """Every text line box on an OCR page, including lines _page_lines drops.
+
+    Backup OCR must not add a line Apple OCR already saw: an annotation in another
+    script is filtered out of _page_lines by design, but Tesseract still reads the
+    same pixels as gibberish and would turn one annotated line into extra text lines
+    that overlap the neighbouring paragraphs.
+    """
+    boxes = []
+    for block in page.get_text("dict")["blocks"]:
+        for line in block.get("lines", []):
+            if "".join(s["text"] for s in line["spans"]).strip():
+                boxes.append(pymupdf.Rect(line["bbox"]))
+    return boxes
+
+
 # OCR misreads of engineering drawings. Apple OCR turns the diameter sign into a digit
 # ("Pipe ⌀48x4" -> "Pipe 048X4", "⌀219x6.5" -> "8219x6.5") and the T of a Chinese
 # standard number into a 1 ("NB/T 47003.1" -> "NB/147003.1"). Both change what the part is.
@@ -429,6 +445,36 @@ def _overlaps(a: pymupdf.Rect, b: pymupdf.Rect) -> bool:
     if v > 0.4 * min(a.height, b.height):
         return True
     return v > 0 and abs((a.y0 + a.y1) / 2 - (b.y0 + b.y1) / 2) < 0.75 * max(a.height, b.height)
+
+
+def _drop_ocr_artifacts(lines: list[dict]) -> list[dict]:
+    """Drop a tall spurious OCR line lying across several ordinary text lines.
+
+    Apple OCR occasionally emits an extra, much taller line over a piece of body text
+    (e.g. a merged fragment of two rows). If the vision model groups it with a
+    paragraph, the group's box covers both paragraphs and neither can be rendered
+    because their boxes appear to collide. Real OCR lines sit on one row and do not
+    overlap two or more other lines at once.
+    """
+    if len(lines) < 4:
+        return lines
+    typical = statistics.median(l["bbox"].height for l in lines)
+    kept = []
+    for line in lines:
+        box = line["bbox"]
+        collisions = 0
+        for other in lines:
+            if other is line:
+                continue
+            other_box = other["bbox"]
+            x = min(box.x1, other_box.x1) - max(box.x0, other_box.x0)
+            y = min(box.y1, other_box.y1) - max(box.y0, other_box.y0)
+            if x >= 0.5 * min(box.width, other_box.width) and y >= 0.5 * min(box.height, other_box.height):
+                collisions += 1
+        if collisions >= 2 and box.height >= 1.5 * typical:
+            continue
+        kept.append(line)
+    return kept
 
 
 def _split_cells(line: dict) -> list[dict]:
@@ -659,10 +705,10 @@ def ocr_lines(page: pymupdf.Page, backup: pymupdf.Page | None = None) -> list[di
     backup_lines = _page_lines(backup) if backup is not None else []
     # A page where Apple OCR read few lines may show no gutter in them but show it in Tesseract's.
     gutter = _gutter(lines) or _gutter(backup_lines)
-    lines = _split_at_gutter(lines, gutter, page)
+    lines = _drop_ocr_artifacts(_split_at_gutter(lines, gutter, page))
     if backup is not None:
-        found = [l["bbox"] for l in lines]
-        typical = statistics.median(b.height for b in found) if len(found) >= 5 else None
+        occupied = [l["bbox"] for l in lines] + _raw_page_boxes(page)
+        typical = statistics.median(l["bbox"].height for l in lines) if len(lines) >= 5 else None
         cells = [cell for l in _split_at_gutter(backup_lines, gutter, backup)
                  for cell in _split_cells(l)]
         # A table cell is often one word ("SHELL", "HEAD"), so a cell needs only a real word.
@@ -670,7 +716,7 @@ def ocr_lines(page: pymupdf.Page, backup: pymupdf.Page | None = None) -> list[di
                  if (len(re.findall(r"[^\W\d_]{2,}", l["text"])) >= 2
                      or (l.get("cell") and re.search(r"[^\W\d_]{3,}", l["text"]))
                      or _paragraph_tail(l, lines, typical))
-                 and not any(_overlaps(l["bbox"], b) for b in found)
+                 and not any(_overlaps(l["bbox"], b) for b in occupied)
                  and not _dot_leader(l, backup)]
         _fix_acronyms(lines, backup_lines)
         if extra:
