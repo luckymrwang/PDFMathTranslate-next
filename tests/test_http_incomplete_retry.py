@@ -22,6 +22,34 @@ def _finish(untranslated, mono=None, dual=None):
 
 
 class IncompleteTranslationRetryTest(unittest.IsolatedAsyncioTestCase):
+    async def test_default_mode_returns_incomplete_for_gateway_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task = api.TaskState(
+                task_id="task",
+                input_path=root / "input.pdf",
+                output_dir=root / "base",
+            )
+            settings = SimpleNamespace(
+                translation=SimpleNamespace(output=str(root / "base"))
+            )
+            calls = 0
+
+            async def stream(_settings, _input_path):
+                nonlocal calls
+                calls += 1
+                yield _finish(2)
+
+            with (
+                patch.object(api, "INCOMPLETE_RETRIES", 0),
+                patch.object(api, "do_translate_async_stream", side_effect=stream),
+            ):
+                await api._run_translation(task, settings)
+
+            self.assertEqual(calls, 1)
+            self.assertEqual(task.error_type, api.INCOMPLETE_TRANSLATION)
+            self.assertIsNone(task.mono_path)
+
     async def test_incomplete_round_is_not_published_and_next_round_completes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -126,6 +154,19 @@ class IncompleteTranslationRetryTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 task.history[-1]["error_type"],
                 api.INCOMPLETE_TRANSLATION,
+            )
+            progress = [
+                event for event in task.history if event["type"] == "progress_update"
+            ]
+            self.assertTrue(progress)
+            self.assertTrue(
+                all(
+                    event.get("stage") == "正在翻译文档，请稍候"
+                    for event in progress
+                )
+            )
+            self.assertFalse(
+                any("补翻失败段落" in str(event.get("stage", "")) for event in progress)
             )
 
     async def test_complete_first_round_is_not_retried(self):

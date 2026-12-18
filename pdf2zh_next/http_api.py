@@ -73,11 +73,12 @@ DEFAULT_NO_MONO = os.environ.get("PDF2ZH_NO_MONO", "true").lower() in (
     "yes",
     "on",
 )
-# A round that leaves paragraphs untranslated is never delivered. Retry it after a
-# delay; successful paragraphs are already in the persistent translation cache, so
-# the next round only sends the missing paragraphs to the remote service.
+# A round that leaves paragraphs untranslated is never delivered. By default the
+# gateway owns the durable retry schedule; successful paragraphs are already in
+# the persistent translation cache, so its next task only sends missing
+# paragraphs. Standalone deployments can enable short in-process rounds here.
 INCOMPLETE_RETRIES = max(
-    0, int(os.environ.get("PDF2ZH_INCOMPLETE_RETRIES", "3"))
+    0, int(os.environ.get("PDF2ZH_INCOMPLETE_RETRIES", "0"))
 )
 INCOMPLETE_RETRY_DELAY = max(
     0.0, float(os.environ.get("PDF2ZH_INCOMPLETE_RETRY_DELAY", "60"))
@@ -436,7 +437,7 @@ async def _run_translation(task: TaskState, settings: SettingsModel) -> None:
                 _serialize_event(
                     {
                         "type": "progress_update",
-                        "stage": "补翻失败段落",
+                        "stage": "正在翻译文档，请稍候",
                         "overall_progress": task.progress,
                     },
                     task,

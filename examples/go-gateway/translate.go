@@ -207,17 +207,31 @@ func (s *Server) handleTranslateTask(w http.ResponseWriter, r *http.Request) {
 		sub = parts[1]
 	}
 
-	if !s.tasks.owns(taskID, openid) {
-		// Do not reveal whether the task exists for another user.
-		writeError(w, http.StatusNotFound, "task not found")
-		return
-	}
-	if s.taskRefunded(taskID) {
-		writeError(w, http.StatusForbidden, "订单已退款，翻译权益已撤销")
-		return
-	}
-	if order, ok := s.paidOrderForTask(taskID); ok && s.handlePaidTask(w, r, order, taskID, sub) {
-		return
+	paidOrder, paid := s.paidOrderForTask(taskID)
+	if paid {
+		// Paid tasks are authenticated from the durable order record so a job
+		// remains reachable after a worker restart or between retry attempts.
+		if paidOrder.OpenID != openid {
+			writeError(w, http.StatusNotFound, "task not found")
+			return
+		}
+		if paidOrder.State == "refunded" {
+			writeError(w, http.StatusForbidden, "订单已退款，翻译权益已撤销")
+			return
+		}
+		if s.handlePaidTask(w, r, paidOrder, taskID, sub) {
+			return
+		}
+	} else {
+		if !s.tasks.owns(taskID, openid) {
+			// Do not reveal whether the task exists for another user.
+			writeError(w, http.StatusNotFound, "task not found")
+			return
+		}
+		if s.taskRefunded(taskID) {
+			writeError(w, http.StatusForbidden, "订单已退款，翻译权益已撤销")
+			return
+		}
 	}
 
 	upstream := "/v1/translate/" + taskID

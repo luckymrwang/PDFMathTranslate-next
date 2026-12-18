@@ -44,8 +44,20 @@ func orderView(order PayOrder) map[string]any {
 		"scan_free_pages": order.ScanFreePages, "scan_discount_fen": order.ScanDiscount, "scanned": order.Scanned,
 		"unit_price_fen": order.UnitPrice, "total_fen": order.Total,
 		"engine": order.Engine, "name": order.Name, "lang_in": order.LangIn, "lang_out": order.LangOut,
-		"task_id": order.TaskID, "delivery": order.Delivery, "created_at": order.CreatedAt, "trial": order.Trial,
+		"task_id": paidStatusTaskID(order), "delivery": order.Delivery, "created_at": order.CreatedAt, "trial": order.Trial,
 		"output": outputOrDefault(order.Output), "translate_figures": order.TranslateFigures}
+}
+
+// paidStatusTaskID is the opaque id the customer polls. Before the first
+// upstream task exists, the durable order id fills that role.
+func paidStatusTaskID(order PayOrder) string {
+	if order.TaskID != "" {
+		return order.TaskID
+	}
+	if order.State == "paid" || order.State == "submitted" {
+		return order.ID
+	}
+	return ""
 }
 
 // Result formats a client may ask for. Translation runs once either way; "both"
@@ -602,6 +614,30 @@ func (s *Server) startPaidOrderLocked(ctx context.Context, id string) (string, e
 		if order.Delivery == "failed" {
 			return "", errors.New("paid translation failed")
 		}
+		now := time.Now().Unix()
+		if order.RetryAt > now {
+			return paidStatusTaskID(order), nil
+		}
+		if order.RetryAt > 0 {
+			// A queued retry is due. The old task id stays usable by polling
+			// clients while TaskHistory supplies the next idempotency attempt.
+			err := s.pay.store.update(id, func(current *PayOrder) error {
+				if current.State == "refunded" {
+					return errors.New("order refunded")
+				}
+				if current.TaskID != "" {
+					current.TaskHistory = append(current.TaskHistory, current.TaskID)
+				}
+				current.TaskID = ""
+				current.RetryAt = 0
+				current.RetryReason = ""
+				return nil
+			})
+			if err != nil {
+				return "", err
+			}
+			continue
+		}
 		if order.TaskID != "" {
 			s.tasks.set(order.TaskID, order.OpenID)
 			return order.TaskID, nil
@@ -622,22 +658,28 @@ func (s *Server) startPaidOrderLocked(ctx context.Context, id string) (string, e
 			return "", s.failPaidOrder(order.ID, alreadyTranslated)
 		}
 		if errors.Is(err, errSubmitConflict) {
-			// The worker lost the task bound to this attempt's key; retry under a fresh key.
-			if err := s.nextPaidAttempt(order.ID); err != nil {
+			// The worker confirmed that the task bound to this attempt's key is
+			// gone, so the next attempt can safely use a fresh key.
+			if err := s.queuePaidRetry(order.ID, "submission_conflict", true); err != nil {
 				return "", err
 			}
-			continue
-		}
-		if errors.Is(err, errSubmitRejected) {
-			// A confirmed rejection/local preflight failure created no task. Bound retries
-			// with the same attempt budget as lost worker tasks, without a tight retry loop.
-			if retryErr := s.nextPaidAttempt(order.ID); retryErr != nil {
-				return "", retryErr
+		} else if errors.Is(err, errSubmitRejected) {
+			// A confirmed rejection/local preflight failure created no task. Back
+			// off durably and use a fresh key on the next submission.
+			if err := s.queuePaidRetry(order.ID, "submission_rejected", true); err != nil {
+				return "", err
 			}
+		} else if err != nil {
+			// Transport errors, 5xx responses, malformed success and persistence failures
+			// may hide a live task. Preserve its key until the worker resolves the outcome.
+			if err := s.queuePaidRetry(order.ID, "submission_uncertain", false); err != nil {
+				return "", err
+			}
+		} else {
+			return taskID, nil
 		}
-		// Transport errors, 5xx responses, malformed success and persistence failures
-		// may hide a live task. Preserve its key until the worker resolves the outcome.
-		return taskID, err
+		current, _ := s.pay.store.get(order.ID)
+		return paidStatusTaskID(current), nil
 	}
 }
 
@@ -689,6 +731,8 @@ func (s *Server) submitPaidOrder(ctx context.Context, order PayOrder) (string, e
 		}
 		current.State = "submitted"
 		current.TaskID = result.ID
+		current.RetryAt = 0
+		current.RetryReason = ""
 		if current.TranslationStartedAt == 0 {
 			current.TranslationStartedAt = time.Now().Unix()
 		}

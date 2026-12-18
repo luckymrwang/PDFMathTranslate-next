@@ -232,7 +232,15 @@ type PayOrder struct {
 	// Untranslated is how many paragraphs the delivered result kept in the source
 	// language because the translation service failed on them.
 	Untranslated int
-	// Delivery is "" while translating, "archived" once results are durable, "failed" when retries are exhausted.
+	// RetryAt is when a failed translation may be submitted again. RetryCount
+	// bounds operational retries; Attempts is also part of the Python
+	// idempotency key and is not incremented for an uncertain submission.
+	RetryAt        int64
+	RetryReason    string
+	RetryAlertedAt int64
+	RetryCount     int
+	// Delivery is "" while translating, "archived" once results are durable,
+	// "failed" when retries are exhausted.
 	Delivery           string
 	FailReason         string
 	Attempts           int

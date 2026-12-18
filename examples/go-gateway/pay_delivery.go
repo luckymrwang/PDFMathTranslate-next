@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log"
 	"net/http"
@@ -16,9 +17,19 @@ import (
 	"time"
 )
 
-// Paid translations are retried at most this many times in total before the
-// order is marked failed and needs a manual refund.
+// maxPaidAttempts bounds the Mac scan worker's own retry loop.
 const maxPaidAttempts = 3
+
+const (
+	// Paid documents get one initial submission plus six durable retries. At the
+	// default delays this gives the operator about five hours to intervene, then
+	// the order stops consuming resources and enters the refund path.
+	maxPaidTranslationRetries = 6
+	paidRetryInitialDelay     = 15 * time.Minute
+	paidRetrySecondDelay      = 30 * time.Minute
+	paidRetryMaxDelay         = time.Hour
+	paidRetryAlertEvery       = 2 * time.Hour
+)
 
 // Unpaid orders older than this are closed by reconciliation.
 const pendingOrderTTL = 30 * time.Minute
@@ -128,6 +139,16 @@ func (s *Server) advancePaidOrder(ctx context.Context, id string, wait bool) err
 	if !ok || order.Delivery != "" || (order.State != "paid" && order.State != "submitted") {
 		return nil
 	}
+	now := time.Now().Unix()
+	if order.RetryAt > now {
+		return nil
+	}
+	if order.RetryAt > 0 {
+		// A durable retry is due. startPaidOrderLocked moves the previous public
+		// task id into TaskHistory before creating the next upstream attempt.
+		_, err := s.startPaidOrderLocked(ctx, id)
+		return err
+	}
 	if order.ScanWorker {
 		return nil // the Mac scan worker drives it; leases are checked in reconcileScanQueue
 	}
@@ -159,7 +180,9 @@ func (s *Server) advancePaidOrder(ctx context.Context, id string, wait bool) err
 			return s.rescueScannedOrder(ctx, id)
 		}
 	}
+	retryReason := errorType
 	if state == "finished" && status.Untranslated > 0 {
+		retryReason = fmt.Sprintf("untranslated_paragraphs=%d", status.Untranslated)
 		log.Printf(
 			"paid translation has untranslated paragraphs, retrying missing paragraphs (order=%s, paragraphs=%d)",
 			id, status.Untranslated,
@@ -168,47 +191,134 @@ func (s *Server) advancePaidOrder(ctx context.Context, id string, wait bool) err
 		log.Printf("paid translation task lost or failed, retrying (order=%s, state=%s)", id, state)
 	}
 	s.deleteUpstreamTask(ctx, order.TaskID)
-	if err := s.nextPaidAttempt(id); err != nil {
-		return err
+	if retryReason == "" {
+		retryReason = "task_" + state
 	}
-	_, err = s.startPaidOrderLocked(ctx, id)
-	return err
+	return s.queuePaidRetry(id, retryReason, true)
 }
 
-// nextPaidAttempt detaches the current task so the order can be resubmitted
-// under a new idempotency key, or marks it failed once attempts run out.
-func (s *Server) nextPaidAttempt(id string) error {
+// paidRetryDelay grows to one hour and then stays there. Jitter is stable per
+// order so a recovered provider does not receive every queued order at once.
+func paidRetryDelay(orderID string, retry int) time.Duration {
+	delay := paidRetryMaxDelay
+	switch {
+	case retry <= 1:
+		delay = paidRetryInitialDelay
+	case retry == 2:
+		delay = paidRetrySecondDelay
+	}
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(orderID))
+	jitter := time.Duration(hash.Sum32()%301) * time.Second
+	return delay + jitter
+}
+
+// queuePaidRetry moves a failed translation into the durable retry queue. The
+// previous TaskID remains attached for customer polling until the retry is due.
+// rotateKey creates a new Python idempotency key; uncertain submissions keep
+// the same key so a task that may already exist is never created twice.
+func (s *Server) queuePaidRetry(id, reason string, rotateKey bool) error {
+	now := time.Now()
+	var retryAlert *PayOrder
+	exhausted := false
 	err := s.pay.store.update(id, func(current *PayOrder) error {
 		if current.State == "refunded" {
 			return errors.New("order refunded")
 		}
-		if current.Attempts+1 >= maxPaidAttempts {
-			current.Delivery = "failed"
+		if current.Delivery == "archived" {
 			return nil
 		}
-		if current.TaskID != "" {
-			current.TaskHistory = append(current.TaskHistory, current.TaskID)
+		if current.Delivery == "failed" {
+			return errPaidFailed
 		}
-		current.TaskID = ""
-		current.Attempts++
+		if current.RetryCount >= maxPaidTranslationRetries {
+			current.Delivery = "failed"
+			current.FailReason = reason
+			current.RetryAt = 0
+			current.RetryReason = reason
+			exhausted = true
+			return nil
+		}
+		current.RetryCount++
+		if rotateKey {
+			current.Attempts++
+		}
+		current.RetryAt = now.Add(paidRetryDelay(id, current.RetryCount)).Unix()
+		current.RetryReason = reason
+		if current.RetryAlertedAt == 0 ||
+			now.Sub(time.Unix(current.RetryAlertedAt, 0)) >= paidRetryAlertEvery {
+			current.RetryAlertedAt = now.Unix()
+			copy := *current
+			retryAlert = &copy
+		}
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	if order, _ := s.pay.store.get(id); order.Delivery == "failed" {
-		log.Printf("paid translation failed after %d attempts; settlement recorded (order=%s)", maxPaidAttempts, id)
-		title, next := "付费订单翻译失败，需人工处理", adoptHint(order)
-		switch {
-		case pointsOnly(order):
-			title, next = "积分订单翻译失败（无需处理）", "\n积分会自动退回，用户已被提示"+scanReorderNote(order)
-		case order.Scanned:
-			title = "扫描件翻译失败，请在 Mac 上立即处理"
-		}
-		s.notify(title, orderSummary(order)+fmt.Sprintf("\n已自动重试 %d 次仍失败", maxPaidAttempts)+next)
+	if exhausted {
+		order, _ := s.pay.store.get(id)
+		s.settleReferrals(order)
+		s.alertPaidRetryExhausted(order)
 		return errPaidFailed
 	}
+	if retryAlert != nil {
+		s.alertPaidRetry(*retryAlert)
+	}
 	return nil
+}
+
+func (s *Server) alertPaidRetry(order PayOrder) {
+	s.notify(
+		"翻译暂未完成，订单已进入自动重试队列",
+		orderSummary(order)+"\n原因："+paidRetryReasonText(order.RetryReason)+
+			fmt.Sprintf(
+				"\n处理：系统最多自动重试 %d 次（约 5 小时），成功后自动交付；达到上限会停止并进入退款处理。",
+				maxPaidTranslationRetries,
+			),
+	)
+}
+
+func (s *Server) alertPaidRetryExhausted(order PayOrder) {
+	title, next := "付费订单翻译失败，请处理退款", "\n请在微信支付商户平台人工退款"
+	switch {
+	case pointsOnly(order):
+		title, next = "积分订单翻译失败（积分已自动退回）", "\n积分已自动退回，无需人工处理"
+	case order.Trial:
+		title, next = "试译任务翻译失败", ""
+	case order.Scanned:
+		title, next = "扫描件翻译失败，请在 Mac 上处理", adoptHint(order)
+	}
+	s.notify(
+		title,
+		orderSummary(order)+"\n原因："+paidRetryReasonText(order.FailReason)+
+			fmt.Sprintf("\n已自动重试 %d 次仍失败，系统已停止继续重试。", maxPaidTranslationRetries)+next,
+	)
+}
+
+func paidRetryReasonText(reason string) string {
+	switch {
+	case reason == "incomplete_translation":
+		return "翻译引擎连续失败，仍有部分段落未完成"
+	case strings.HasPrefix(reason, "untranslated_paragraphs="):
+		return "仍有 " + strings.TrimPrefix(reason, "untranslated_paragraphs=") + " 个段落未完成"
+	case reason == "BingForbiddenError":
+		return "Bing 网页接口返回 403"
+	case reason == "task_missing":
+		return "翻译任务在服务端已丢失"
+	case reason == "task_error":
+		return "翻译任务执行失败"
+	case reason == "task_finished":
+		return "译文检查未通过"
+	case reason == "submission_conflict":
+		return "服务端要求重新创建翻译任务"
+	case reason == "submission_rejected":
+		return "翻译请求被服务端拒绝"
+	case reason == "submission_uncertain":
+		return "暂时无法确认翻译请求是否已受理"
+	default:
+		return reason
+	}
 }
 
 // failPaidOrder marks an order whose input can never be translated, skipping retries.
@@ -225,6 +335,7 @@ func (s *Server) failPaidOrder(id, reason string) error {
 	}
 	log.Printf("paid translation cannot succeed (%s); settlement recorded (order=%s)", reason, id)
 	order, _ := s.pay.store.get(id)
+	s.settleReferrals(order)
 	why := "\n原因：" + failReasonText(reason)
 	switch {
 	case pointsOnly(order):
@@ -535,6 +646,13 @@ func (s *Server) paidOrderForTask(taskID string) (PayOrder, bool) {
 		return PayOrder{}, false
 	}
 	for _, order := range s.pay.store.all() {
+		// Before a paid task has ever been submitted (for example while an
+		// uncertain submission is queued), the order id is the stable public
+		// status id returned by /pay/orders/{id}/start.
+		if order.ID == taskID &&
+			(order.State == "paid" || order.State == "submitted" || order.State == "refunded") {
+			return order, true
+		}
 		if order.TaskID == taskID {
 			return order, true
 		}
@@ -641,6 +759,16 @@ func (s *Server) writePaidStatus(w http.ResponseWriter, r *http.Request, order P
 		s.writeScanStatus(w, order, taskID)
 		return
 	}
+	writeProgress := func(out map[string]any) {
+		out["reminder_template"] = s.scanTemplate(order, time.Now().Unix())
+		out["reminder_enabled"] = order.ScanReminder != ""
+		writeJSON(w, http.StatusOK, out)
+	}
+	pending := map[string]any{"id": taskID, "state": "queued", "stage": "正在翻译文档，请稍候", "progress": 0.0}
+	if order.RetryAt > time.Now().Unix() {
+		writeProgress(pending)
+		return
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), defaultSubmitTimeout)
 		defer cancel()
@@ -648,14 +776,8 @@ func (s *Server) writePaidStatus(w http.ResponseWriter, r *http.Request, order P
 			log.Printf("paid translation delivery pending (order=%s): %v", order.ID, err)
 		}
 	}()
-	writeProgress := func(out map[string]any) {
-		out["reminder_template"] = s.scanTemplate(order, time.Now().Unix())
-		out["reminder_enabled"] = order.ScanReminder != ""
-		writeJSON(w, http.StatusOK, out)
-	}
-	recovering := map[string]any{"id": taskID, "state": "queued", "stage": "正在恢复翻译任务", "progress": 0.0}
 	if order.TaskID == "" {
-		writeProgress(recovering)
+		writeProgress(pending)
 		return
 	}
 	// Fail fast so the client sees an error instead of its own request timeout.
@@ -686,7 +808,7 @@ func (s *Server) writePaidStatus(w http.ResponseWriter, r *http.Request, order P
 		writeError(w, http.StatusBadGateway, "translation service unavailable")
 		return
 	}
-	writeProgress(recovering)
+	writeProgress(pending)
 }
 
 func (s *Server) writePaidResult(w http.ResponseWriter, r *http.Request, order PayOrder) {

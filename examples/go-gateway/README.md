@@ -43,7 +43,9 @@ Bing 默认可用。下列环境变量配置后会向小程序开放对应引擎
 | `AZURE_FALLBACK_BASE_URL` | 否 | `https://2026669.xyz:63425/v1` | OpenAI 兼容接口地址 |
 | `AZURE_FALLBACK_MODEL` | 否 | `workbuddy-ai/hy4flash-free` | 模型 ID |
 
-Bing 网页接口返回 HTTP 403 后，当前翻译轮次立即停止继续请求 Bing。Python 服务会在稍后重新执行翻译，已成功段落从持久化缓存读取，只请求失败段落。默认最多补翻 3 次，等待时间依次为 60、120、240 秒，可用 Python 服务环境变量 `PDF2ZH_INCOMPLETE_RETRIES`、`PDF2ZH_INCOMPLETE_RETRY_DELAY` 调整。仍不完整时任务返回 `incomplete_translation`，网关不会归档或向用户交付带漏翻的结果。
+Bing 网页接口返回 HTTP 403 后，当前翻译轮次立即停止继续请求 Bing。默认由网关统一控制重试，Python 服务本轮仍不完整时立即返回 `incomplete_translation`，网关不会归档或向用户交付带漏翻的结果。独立部署的 Python 服务仍可用 `PDF2ZH_INCOMPLETE_RETRIES`、`PDF2ZH_INCOMPLETE_RETRY_DELAY` 开启短间隔任务内补翻。
+
+网关会把上游失败或译文不完整的付费订单保存到持久重试队列，服务重启后继续按计划执行。同一订单同时只提交一个上游任务；每次等待依次为 15 分钟、30 分钟、之后每小时，并附加按订单固定的 0–5 分钟抖动。最多自动重试 6 次，累计留出约 5 小时处理窗口。等待期间页面只显示“正在翻译文档，请稍候”，不暴露引擎、限流或重试次数。订单首次进入队列时向运维推送一次，停留期间每 2 小时最多再提醒一次。第 6 次仍失败就停止重试并把订单标为失败：积分订单自动退回积分，现金订单推送人工退款告警并在微信支付商户平台处理。
 
 > 安全：`WECHAT_APPSECRET` 与 `JWT_SECRET` 绝不要写进代码或日志；`session_key` 只保存在服务端。
 
