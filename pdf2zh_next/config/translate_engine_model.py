@@ -572,7 +572,19 @@ class AzureSettings(BaseModel):
     )
     azure_fallback_bing: bool = Field(
         default=False,
-        description="Translate with Bing when Azure is unavailable (quota used up, errors)",
+        description="Use the model and Bing fallbacks when Azure is unavailable",
+    )
+    azure_fallback_openai_base_url: str | None = Field(
+        default=None,
+        description="OpenAI-compatible base URL used before Bing fallback",
+    )
+    azure_fallback_openai_api_key: str | None = Field(
+        default=None,
+        description="API key for the OpenAI-compatible fallback",
+    )
+    azure_fallback_openai_model: str | None = Field(
+        default=None,
+        description="Model name for the OpenAI-compatible fallback",
     )
 
     def validate_settings(self) -> None:
@@ -581,10 +593,31 @@ class AzureSettings(BaseModel):
         self.azure_api_key = _clean_string(self.azure_api_key)
         self.azure_endpoint = _clean_string(self.azure_endpoint)
         self.azure_region = _clean_string(self.azure_region)
+        fallback_fields = (
+            self.azure_fallback_openai_base_url,
+            self.azure_fallback_openai_api_key,
+            self.azure_fallback_openai_model,
+        )
+        if any(fallback_fields) and not all(fallback_fields):
+            raise ValueError("OpenAI fallback requires base URL, API key, and model")
+        if any(fallback_fields) and not self.azure_fallback_bing:
+            raise ValueError("OpenAI fallback requires Azure fallback to be enabled")
+        if all(fallback_fields):
+            self.azure_fallback_openai_base_url = _clean_url(
+                self.azure_fallback_openai_base_url
+            )
+            self.azure_fallback_openai_api_key = _clean_string(
+                self.azure_fallback_openai_api_key
+            )
+            self.azure_fallback_openai_model = _clean_string(
+                self.azure_fallback_openai_model
+            )
 
 
 GUI_PASSWORD_FIELDS.append("azure_api_key")
 GUI_SENSITIVE_FIELDS.append("azure_endpoint")
+GUI_PASSWORD_FIELDS.append("azure_fallback_openai_api_key")
+GUI_SENSITIVE_FIELDS.append("azure_fallback_openai_base_url")
 
 
 class AnythingLLMSettings(BaseModel):

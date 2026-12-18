@@ -73,6 +73,16 @@ DEFAULT_NO_MONO = os.environ.get("PDF2ZH_NO_MONO", "true").lower() in (
     "yes",
     "on",
 )
+# A round that leaves paragraphs untranslated is never delivered. Retry it after a
+# delay; successful paragraphs are already in the persistent translation cache, so
+# the next round only sends the missing paragraphs to the remote service.
+INCOMPLETE_RETRIES = max(
+    0, int(os.environ.get("PDF2ZH_INCOMPLETE_RETRIES", "3"))
+)
+INCOMPLETE_RETRY_DELAY = max(
+    0.0, float(os.environ.get("PDF2ZH_INCOMPLETE_RETRY_DELAY", "60"))
+)
+INCOMPLETE_TRANSLATION = "incomplete_translation"
 
 _SENTINEL = object()  # marks end of an SSE stream
 
@@ -315,28 +325,127 @@ async def _run_translation(task: TaskState, settings: SettingsModel) -> None:
         task.finish_stream()
         return
     sem = _get_semaphore()
-    async with sem:
-        # Holding a slot means running, even before the first progress event arrives.
-        task.status = "running"
-        try:
-            async for event in do_translate_async_stream(settings, task.input_path):
-                task.publish(_serialize_event(event, task))
-                if event.get("type") in ("finish", "error"):
-                    break
-        except asyncio.CancelledError:
-            task.status = "cancelled"
-            task.publish({"type": "error", "error": "cancelled",
-                          "error_type": "Cancelled", "details": ""})
-            raise
-        except Exception as e:  # noqa: BLE001 - surface any failure to the client
-            logger.exception("translation task %s failed", task.task_id)
-            task.status = "error"
-            task.error = str(e)
-            task.error_type = e.__class__.__name__
-            task.publish({"type": "error", "error": task.error,
-                          "error_type": task.error_type, "details": ""})
-        finally:
-            task.finish_stream()
+    task.status = "running"
+    try:
+        base_output = Path(settings.translation.output or task.output_dir)
+        for attempt in range(INCOMPLETE_RETRIES + 1):
+            attempt_output = (
+                base_output
+                if attempt == 0
+                else base_output / f"retry-{attempt + 1}"
+            )
+            attempt_output.mkdir(parents=True, exist_ok=True)
+            settings.translation.output = str(attempt_output)
+            missing = 0
+            terminal = False
+            stream = None
+            try:
+                async with sem:
+                    stream = do_translate_async_stream(settings, task.input_path)
+                    try:
+                        async for event in stream:
+                            event_type = event.get("type")
+                            if event_type == "finish":
+                                missing = int(
+                                    event.get("untranslated_paragraphs") or 0
+                                )
+                                if missing > 0:
+                                    # Let the translation subprocess finish and
+                                    # close its pipe before starting the next round.
+                                    continue
+                            task.publish(_serialize_event(event, task))
+                            if event_type == "finish":
+                                terminal = True
+                                continue
+                            if event_type == "error":
+                                terminal = True
+                                break
+                    finally:
+                        if stream is not None:
+                            await stream.aclose()
+            except asyncio.CancelledError:
+                task.status = "cancelled"
+                task.publish(
+                    {
+                        "type": "error",
+                        "error": "cancelled",
+                        "error_type": "Cancelled",
+                        "details": "",
+                    }
+                )
+                raise
+            except Exception as e:  # noqa: BLE001 - surface any failure to the client
+                logger.exception("translation task %s failed", task.task_id)
+                task.status = "error"
+                task.error = str(e)
+                task.error_type = e.__class__.__name__
+                task.publish(
+                    {
+                        "type": "error",
+                        "error": task.error,
+                        "error_type": task.error_type,
+                        "details": "",
+                    }
+                )
+                return
+            if terminal:
+                return
+            if missing <= 0:
+                task.status = "error"
+                task.error = "Translation ended without a result"
+                task.error_type = "MissingResult"
+                task.publish(
+                    {
+                        "type": "error",
+                        "error": task.error,
+                        "error_type": task.error_type,
+                        "details": "",
+                    }
+                )
+                return
+            task.mono_path = None
+            task.dual_path = None
+            task.untranslated_paragraphs = missing
+            if attempt >= INCOMPLETE_RETRIES:
+                task.publish(
+                    _serialize_event(
+                        {
+                            "type": "error",
+                            "error": (
+                                f"仍有 {missing} 个段落未翻译，"
+                                "本任务不会交付不完整译文"
+                            ),
+                            "error_type": INCOMPLETE_TRANSLATION,
+                            "details": "",
+                        },
+                        task,
+                    )
+                )
+                return
+            delay = INCOMPLETE_RETRY_DELAY * (2**attempt)
+            logger.warning(
+                "translation task %s has %d untranslated paragraphs; "
+                "retrying missing paragraphs in %.0f seconds (%d/%d)",
+                task.task_id,
+                missing,
+                delay,
+                attempt + 1,
+                INCOMPLETE_RETRIES,
+            )
+            task.publish(
+                _serialize_event(
+                    {
+                        "type": "progress_update",
+                        "stage": "补翻失败段落",
+                        "overall_progress": task.progress,
+                    },
+                    task,
+                )
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
+    finally:
+        task.finish_stream()
 
 
 # --- FastAPI app ---------------------------------------------------------------

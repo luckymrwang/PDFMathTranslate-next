@@ -131,43 +131,67 @@ func TestPaidOrderFailsAfterMaxAttempts(t *testing.T) {
 	}
 }
 
-func TestUntranslatedParagraphsAreDeliveredAndAlerted(t *testing.T) {
-	for _, untranslated := range []int{0, 2} {
-		alerts := newAlertSink(t)
-		s := testPayServer(t)
-		python := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/v1/translate/task-u":
-				writeJSON(w, 200, map[string]any{"state": "finished", "untranslated_paragraphs": untranslated})
-			case "/v1/translate/task-u/mono":
-				_, _ = io.WriteString(w, "%PDF-mono")
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		s.pdf2zh = NewPdf2zhClient(python.URL)
-		order := paidOrderFixture(t, s, "Tuntr", "task-u", 0)
+func TestIncompleteTranslationIsRetriedBeforeDelivery(t *testing.T) {
+	s := testPayServer(t)
+	var submitted int
+	python := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/translate":
+			_, _ = io.Copy(io.Discard, r.Body)
+			submitted++
+			writeJSON(w, 200, map[string]string{"id": "task-u2"})
+		case r.URL.Path == "/v1/translate/task-u":
+			writeJSON(w, 200, map[string]any{"state": "finished", "untranslated_paragraphs": 2})
+		case r.URL.Path == "/v1/translate/task-u2":
+			writeJSON(w, 200, map[string]any{"state": "finished", "untranslated_paragraphs": 0})
+		case r.URL.Path == "/v1/translate/task-u2/mono":
+			_, _ = io.WriteString(w, "%PDF-mono")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	s.pdf2zh = NewPdf2zhClient(python.URL)
+	order := paidOrderFixture(t, s, "Tuntr", "task-u", 0)
 
-		if err := s.advancePaidOrder(context.Background(), order.ID, true); err != nil {
-			t.Fatal(err)
+	if err := s.advancePaidOrder(context.Background(), order.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	retried, _ := s.pay.store.get(order.ID)
+	if retried.Delivery != "" || retried.TaskID != "task-u2" || retried.Attempts != 1 || submitted != 1 {
+		t.Fatalf("incomplete result was not retried cleanly: %+v submitted=%d", retried, submitted)
+	}
+	if len(retried.TaskHistory) != 1 || retried.TaskHistory[0] != "task-u" {
+		t.Fatalf("incomplete task history not kept: %v", retried.TaskHistory)
+	}
+
+	if err := s.advancePaidOrder(context.Background(), order.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	python.Close()
+	done, _ := s.pay.store.get(order.ID)
+	if done.Delivery != "archived" || done.Untranslated != 0 || done.MonoFile == "" {
+		t.Fatalf("completed retry was not archived: %+v", done)
+	}
+}
+
+func TestIncompleteTranslationIsNeverDeliveredAfterMaxAttempts(t *testing.T) {
+	s := testPayServer(t)
+	python := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			t.Error("exhausted incomplete order must not be resubmitted")
 		}
-		python.Close()
-		done, _ := s.pay.store.get(order.ID)
-		if done.Delivery != "archived" || done.Untranslated != untranslated {
-			t.Fatalf("partial result must still be delivered with its count: %+v", done)
-		}
-		if untranslated > 0 {
-			alerts.wait(t, "2 段漏翻")
-		} else {
-			time.Sleep(50 * time.Millisecond)
-			alerts.mu.Lock()
-			for _, title := range alerts.titles {
-				if strings.Contains(title, "漏翻") {
-					t.Errorf("complete result must not alert: %q", title)
-				}
-			}
-			alerts.mu.Unlock()
-		}
+		writeJSON(w, 200, map[string]any{"state": "finished", "untranslated_paragraphs": 2})
+	}))
+	defer python.Close()
+	s.pdf2zh = NewPdf2zhClient(python.URL)
+	order := paidOrderFixture(t, s, "Tuntrmax", "task-u", maxPaidAttempts-1)
+
+	if err := s.advancePaidOrder(context.Background(), order.ID, true); err != errPaidFailed {
+		t.Fatalf("expected permanent failure, got %v", err)
+	}
+	failed, _ := s.pay.store.get(order.ID)
+	if failed.Delivery != "failed" || failed.MonoFile != "" || failed.DualFile != "" {
+		t.Fatalf("incomplete result must not be delivered: %+v", failed)
 	}
 }
 
@@ -517,7 +541,7 @@ func TestOrdinaryTranslationReminder(t *testing.T) {
 	}
 	// No further progress polls. Archive with the pre-subscription snapshot.
 	unlock, _ := s.pay.locks.acquire(order.ID, true)
-	err := s.archivePaidResult(context.Background(), order, 0)
+	err := s.archivePaidResult(context.Background(), order)
 	unlock()
 	if err != nil {
 		t.Fatal(err)

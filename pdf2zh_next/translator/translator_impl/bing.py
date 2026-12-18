@@ -23,6 +23,30 @@ BING_SID_TTL = 300
 BING_TIMEOUT = (10, 30)
 
 
+class BingForbiddenError(Exception):
+    """Bing's web endpoint rejected this translation round with HTTP 403."""
+
+
+_bing_forbidden = threading.Event()
+
+
+def _is_bing_forbidden() -> bool:
+    return _bing_forbidden.is_set()
+
+
+def _block_bing_round() -> None:
+    _bing_forbidden.set()
+
+
+def reset_bing_block() -> None:
+    """Allow Bing requests again when a new translation round starts."""
+    _bing_forbidden.clear()
+
+
+def _retry_bing_error(error: Exception) -> bool:
+    return not isinstance(error, BingForbiddenError)
+
+
 class BingTranslator(BaseTranslator):
     # https://github.com/immersive-translate/old-immersive-translate/blob/6df13da22664bea2f51efe5db64c63aca59c4e79/src/background/translationService.js
     name = "bing"
@@ -49,6 +73,9 @@ class BingTranslator(BaseTranslator):
         # No custom headers here: the page parameters are only accepted by the POST
         # below when they were fetched this way.
         response = self.session.get(self.endpoint, timeout=BING_TIMEOUT)
+        if response.status_code == 403:
+            _block_bing_round()
+            raise BingForbiddenError("Bing translator page returned HTTP 403")
         response.raise_for_status()
         url = response.url[:-10]
         ig = re.findall(r"\"ig\":\"(.*?)\"", response.text)[0]
@@ -71,6 +98,8 @@ class BingTranslator(BaseTranslator):
             self._sid = None
 
     def do_translate(self, text, rate_limit_params: dict = None):
+        if _is_bing_forbidden():
+            raise BingForbiddenError("Bing web fallback is blocked for this round")
         # Bing accepts at most 1000 characters; translate long paragraphs in pieces
         # instead of truncating them, which silently dropped the rest of the text.
         chunks = _split_text(text, BING_MAX_CHARS)
@@ -79,18 +108,24 @@ class BingTranslator(BaseTranslator):
         joiner = "" if self.lang_out.lower().startswith(("zh", "ja", "ko")) else " "
         return joiner.join(self._translate_chunk(chunk) for chunk in chunks)
 
-    # Bing is a scraped web endpoint whose connections are reset in bursts, so retry for
-    # about three minutes (with jitter, so parallel paragraphs do not retry in lockstep).
+    # Connection resets may clear, but a 403 is a round-level rejection. Retrying every
+    # paragraph afterwards only amplifies the block and wastes the whole task.
     @retry(
-        retry=retry_if_exception(Exception),
+        retry=retry_if_exception(_retry_bing_error),
         stop=stop_after_attempt(8),
         wait=wait_exponential(multiplier=2, min=2, max=60) + wait_random(0, 3),
         before_sleep=before_sleep_log(logger, logging.WARNING),
         reraise=True,
     )
     def _translate_chunk(self, text):
+        if _is_bing_forbidden():
+            raise BingForbiddenError("Bing web fallback is blocked for this round")
         try:
             url, ig, iid, key, token = self._get_sid()
+            # Another worker may have received a 403 while this one was waiting for
+            # the session parameters. Do not start a new Bing request after that.
+            if _is_bing_forbidden():
+                raise BingForbiddenError("Bing web fallback is blocked for this round")
             response = self.session.post(
                 f"{url}ttranslatev3?IG={ig}&IID={iid}",
                 data={
@@ -103,8 +138,22 @@ class BingTranslator(BaseTranslator):
                 headers=self.headers,
                 timeout=BING_TIMEOUT,
             )
+            if response.status_code == 403:
+                self._drop_sid()
+                _block_bing_round()
+                raise BingForbiddenError(
+                    "Bing web fallback returned HTTP 403; stopped this round"
+                )
             response.raise_for_status()
-            return response.json()[0]["translations"][0]["text"]
+            payload = response.json()
+            if isinstance(payload, dict) and str(payload.get("statusCode")) == "403":
+                self._drop_sid()
+                _block_bing_round()
+                raise BingForbiddenError(
+                    "Bing web fallback rejected the request with status 403; "
+                    "stopped this round"
+                )
+            return payload[0]["translations"][0]["text"]
         except Exception:
             # An expired token answers {"statusCode":400}; a reset connection may mean a
             # dead page too. Either way the next attempt fetches fresh parameters.

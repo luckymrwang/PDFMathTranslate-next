@@ -144,8 +144,10 @@ func (s *Server) advancePaidOrder(ctx context.Context, id string, wait bool) err
 	case "queued", "running":
 		return nil
 	case "finished":
-		if err := s.archivePaidResult(ctx, order, status.Untranslated); !errors.Is(err, errNoResult) {
-			return err
+		if status.Untranslated == 0 {
+			if err := s.archivePaidResult(ctx, order); !errors.Is(err, errNoResult) {
+				return err
+			}
 		}
 	case "error":
 		if errorType == alreadyTranslated || errorType == documentTooComplex {
@@ -157,7 +159,14 @@ func (s *Server) advancePaidOrder(ctx context.Context, id string, wait bool) err
 			return s.rescueScannedOrder(ctx, id)
 		}
 	}
-	log.Printf("paid translation task lost or failed, retrying (order=%s, state=%s)", id, state)
+	if state == "finished" && status.Untranslated > 0 {
+		log.Printf(
+			"paid translation has untranslated paragraphs, retrying missing paragraphs (order=%s, paragraphs=%d)",
+			id, status.Untranslated,
+		)
+	} else {
+		log.Printf("paid translation task lost or failed, retrying (order=%s, state=%s)", id, state)
+	}
 	s.deleteUpstreamTask(ctx, order.TaskID)
 	if err := s.nextPaidAttempt(id); err != nil {
 		return err
@@ -421,7 +430,7 @@ func (s *Server) expireOrder(ctx context.Context, id string) error {
 	})
 }
 
-func (s *Server) archivePaidResult(ctx context.Context, order PayOrder, untranslated int) error {
+func (s *Server) archivePaidResult(ctx context.Context, order PayOrder) error {
 	dir := filepath.Join(s.pay.store.dir, "results")
 	mono, err := s.saveResult(ctx, order.TaskID, "mono", filepath.Join(dir, order.ID+"-mono.pdf"))
 	if err != nil {
@@ -440,7 +449,7 @@ func (s *Server) archivePaidResult(ctx context.Context, order PayOrder, untransl
 		}
 		current.MonoFile, current.DualFile, current.Delivery = mono, dual, "archived"
 		current.DeliveredAt = time.Now().Unix()
-		current.Untranslated = untranslated
+		current.Untranslated = 0
 		return nil
 	})
 	if err != nil {
@@ -450,21 +459,7 @@ func (s *Server) archivePaidResult(ctx context.Context, order PayOrder, untransl
 	if err := s.uploadArchived(ctx, order.ID); err != nil {
 		log.Printf("result upload to object storage deferred (order=%s): %v", order.ID, err)
 	}
-	if untranslated > 0 {
-		s.alertUntranslated(order, untranslated)
-	}
 	return nil
-}
-
-// alertUntranslated tells the operator that a delivered result kept some paragraphs in
-// the source language because the translation service failed on them (e.g. Bing
-// resetting connections). The order is still delivered; the operator decides whether to
-// rerun it, which only retranslates the missing paragraphs thanks to the cache.
-func (s *Server) alertUntranslated(order PayOrder, untranslated int) {
-	log.Printf("delivered with untranslated paragraphs (order=%s, paragraphs=%d)", order.ID, untranslated)
-	s.notify(fmt.Sprintf("译文有 %d 段漏翻，请检查", untranslated), orderSummary(order)+
-		fmt.Sprintf("\n翻译服务对 %d 个段落请求失败，这些段落保留了原文；译文已交付给用户。", untranslated)+
-		"\n可重跑补翻（已翻译的段落有缓存，只会重翻失败的部分），或改用其他引擎。")
 }
 
 // uploadArchived moves archived results into object storage, then frees the

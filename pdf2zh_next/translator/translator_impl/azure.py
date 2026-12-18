@@ -20,6 +20,8 @@ from tenacity import wait_exponential
 logger = logging.getLogger(__name__)
 
 AZURE_TIMEOUT = (10, 30)
+MODEL_FALLBACK_TIMEOUT = (10, 60)
+MODEL_FALLBACK_BLOCK_SECONDS = 60
 # Bad key / exhausted free quota: Azure keeps refusing until the month rolls over.
 BLOCK_AUTH_SECONDS = 30 * 60
 # Throttled: only a short breather is needed.
@@ -37,6 +39,72 @@ class AzureUnavailableError(Exception):
 
 class AzureTransientError(Exception):
     """A server-side error that may succeed on retry."""
+
+
+class ModelFallbackTransientError(Exception):
+    """The model fallback failed in a way that may clear on a short retry."""
+
+
+class ModelFallbackTranslator(BaseTranslator):
+    """Translate through an OpenAI-compatible model before using web Bing."""
+
+    name = "azure_model"
+
+    def __init__(
+        self,
+        settings: SettingsModel,
+        rate_limiter: BaseRateLimiter,
+        base_url: str,
+        api_key: str,
+        model: str,
+    ):
+        super().__init__(settings, rate_limiter)
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        self.session = requests.Session()
+
+    @retry(
+        retry=retry_if_exception_type(
+            (requests.RequestException, ModelFallbackTransientError)
+        ),
+        stop=stop_after_attempt(2),
+        wait=wait_exponential(multiplier=1, min=1, max=2),
+        before_sleep=before_sleep_log(logger, logging.WARNING),
+        reraise=True,
+    )
+    def do_translate(self, text, rate_limit_params: dict = None):
+        response = self.session.post(
+            f"{self.base_url}/chat/completions",
+            headers=self.headers,
+            json={
+                "model": self.model,
+                "messages": self.prompt(text),
+            },
+            timeout=MODEL_FALLBACK_TIMEOUT,
+        )
+        status = response.status_code
+        if status in (408, 429) or status >= 500:
+            raise ModelFallbackTransientError(
+                f"model fallback temporarily unavailable ({status})"
+            )
+        if status >= 400:
+            raise RuntimeError(f"model fallback rejected the request ({status})")
+        payload = response.json()
+        content = payload["choices"][0]["message"]["content"]
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") for part in content if isinstance(part, dict)
+            )
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("model fallback returned empty content")
+        translated = self._remove_cot_content(content.strip()).strip()
+        if not translated:
+            raise ValueError("model fallback returned empty translation")
+        return translated
 
 
 # Shared by every translator instance in the process: once the free quota is gone, the
@@ -154,6 +222,15 @@ class AzureTranslator(BaseTranslator):
         self.endpoint = (engine.azure_endpoint or "").rstrip("/")
         self.region = engine.azure_region
         self.fallback_to_bing = bool(engine.azure_fallback_bing)
+        self.fallback_model_base_url = (
+            getattr(engine, "azure_fallback_openai_base_url", None) or ""
+        ).rstrip("/")
+        self.fallback_model_api_key = (
+            getattr(engine, "azure_fallback_openai_api_key", None) or ""
+        )
+        self.fallback_model_name = (
+            getattr(engine, "azure_fallback_openai_model", None) or ""
+        )
         self.headers = {
             "Ocp-Apim-Subscription-Key": engine.azure_api_key,
             "Content-Type": "application/json",
@@ -163,6 +240,9 @@ class AzureTranslator(BaseTranslator):
         self.session = requests.Session()
         self._bing = None
         self._bing_lock = threading.Lock()
+        self._model_fallback = None
+        self._model_fallback_lock = threading.Lock()
+        self._model_blocked_until = 0.0
         self._settings = settings
         self._rate_limiter = rate_limiter
         # Fallback results are stored under the azure cache key too, so a translation
@@ -173,6 +253,36 @@ class AzureTranslator(BaseTranslator):
             if self._bing is None:
                 self._bing = BingTranslator(self._settings, self._rate_limiter)
             return self._bing
+
+    def _fallback_model(self):
+        with self._model_fallback_lock:
+            if self._model_fallback is None:
+                self._model_fallback = ModelFallbackTranslator(
+                    self._settings,
+                    self._rate_limiter,
+                    self.fallback_model_base_url,
+                    self.fallback_model_api_key,
+                    self.fallback_model_name,
+                )
+            return self._model_fallback
+
+    def _fallback_translate(self, text):
+        model_configured = (
+            self.fallback_model_base_url
+            and self.fallback_model_api_key
+            and self.fallback_model_name
+        )
+        if model_configured and time.monotonic() >= self._model_blocked_until:
+            try:
+                return self._fallback_model().do_translate(text)
+            except Exception as e:
+                self._model_blocked_until = (
+                    time.monotonic() + MODEL_FALLBACK_BLOCK_SECONDS
+                )
+                logger.warning(
+                    f"Model fallback failed ({e!r}); using Bing web fallback"
+                )
+        return self._fallback().do_translate(text)
 
     @retry(
         retry=retry_if_exception_type((requests.RequestException, AzureTransientError)),
@@ -213,7 +323,7 @@ class AzureTranslator(BaseTranslator):
 
     def do_translate(self, text, rate_limit_params: dict = None):
         if self.fallback_to_bing and _is_blocked():
-            return self._fallback().do_translate(text)
+            return self._fallback_translate(text)
         try:
             return self._azure_translate(text)
         except AzureUnavailableError as e:
@@ -221,7 +331,7 @@ class AzureTranslator(BaseTranslator):
                 raise
             if _block(e.block_seconds):
                 logger.warning(
-                    f"{e}; using Bing for the next {e.block_seconds // 60} minutes"
+                    f"{e}; using fallback for the next {e.block_seconds // 60} minutes"
                 )
             if (
                 e.status != 429
@@ -230,5 +340,5 @@ class AzureTranslator(BaseTranslator):
         except Exception as e:
             if not self.fallback_to_bing:
                 raise
-            logger.warning(f"Azure translation failed ({e!r}); falling back to Bing")
-        return self._fallback().do_translate(text)
+            logger.warning(f"Azure translation failed ({e!r}); using fallback")
+        return self._fallback_translate(text)

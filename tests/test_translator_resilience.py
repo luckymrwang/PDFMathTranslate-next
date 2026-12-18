@@ -3,7 +3,9 @@ from types import SimpleNamespace
 import pytest
 import requests
 from pdf2zh_next.translator.translator_impl import azure as azure_module
+from pdf2zh_next.translator.translator_impl import bing as bing_module
 from pdf2zh_next.translator.translator_impl.azure import AzureTranslator
+from pdf2zh_next.translator.translator_impl.azure import ModelFallbackTranslator
 from pdf2zh_next.translator.translator_impl.bing import BingTranslator
 
 
@@ -39,12 +41,12 @@ def _bing_ok(text="bing"):
     return FakeResponse(payload=[{"translations": [{"text": text}]}])
 
 
+def _model_ok(text="model"):
+    return FakeResponse(payload={"choices": [{"message": {"content": text}}]})
+
+
 def _azure_ok(text="azure"):
     return FakeResponse(payload=[{"translations": [{"text": text}]}])
-
-
-def _no_sleep(_seconds):
-    pass
 
 
 def _no_sleep(_seconds):
@@ -56,10 +58,13 @@ def _fast(monkeypatch, tmp_path):
     monkeypatch.setenv("AZURE_STATE_FILE", str(tmp_path / "azure-state.json"))
     monkeypatch.setattr(azure_module, "_last_recovery_check", 0.0)
     azure_module._reset_block()
+    bing_module.reset_bing_block()
     monkeypatch.setattr(BingTranslator._translate_chunk.retry, "sleep", _no_sleep)
     monkeypatch.setattr(AzureTranslator._azure_translate.retry, "sleep", _no_sleep)
+    monkeypatch.setattr(ModelFallbackTranslator.do_translate.retry, "sleep", _no_sleep)
     yield
     azure_module._reset_block()
+    bing_module.reset_bing_block()
 
 
 def _bing(monkeypatch, responses):
@@ -114,8 +119,77 @@ def test_bing_gives_up_with_the_original_error(monkeypatch):
     assert len(calls) == 8
 
 
-def _azure(monkeypatch, azure_responses, bing_responses=(), fallback=True):
-    settings = _settings()
+def test_bing_403_stops_the_round_without_retrying(monkeypatch):
+    bing, _, calls = _bing(monkeypatch, [FakeResponse(status=403)])
+    with pytest.raises(bing_module.BingForbiddenError):
+        bing.do_translate("first")
+    assert len(calls) == 1
+
+    with pytest.raises(bing_module.BingForbiddenError):
+        bing.do_translate("second")
+    assert len(calls) == 1
+
+
+def test_bing_json_status_403_also_stops_the_round(monkeypatch):
+    bing, _, calls = _bing(
+        monkeypatch,
+        [FakeResponse(payload={"statusCode": 403})],
+    )
+    with pytest.raises(bing_module.BingForbiddenError):
+        bing.do_translate("first")
+    with pytest.raises(bing_module.BingForbiddenError):
+        bing.do_translate("second")
+    assert len(calls) == 1
+
+
+def test_bing_page_403_also_stops_the_round(monkeypatch):
+    bing = BingTranslator(_settings(), None)
+    gets = []
+
+    def get(*_args, **_kwargs):
+        gets.append(1)
+        return FakeResponse(status=403)
+
+    monkeypatch.setattr(bing.session, "get", get)
+    monkeypatch.setattr(
+        bing.session,
+        "post",
+        lambda *_args, **_kwargs: pytest.fail("403 must not issue a POST"),
+    )
+    with pytest.raises(bing_module.BingForbiddenError):
+        bing.do_translate("first")
+    with pytest.raises(bing_module.BingForbiddenError):
+        bing.do_translate("second")
+    assert len(gets) == 1
+
+
+def test_bing_does_not_post_if_another_worker_blocks_while_fetching_parameters(
+    monkeypatch,
+):
+    bing = BingTranslator(_settings(), None)
+
+    def find_sid():
+        bing_module._block_bing_round()
+        return ("https://www.bing.com/", "ig", "iid", "key", "token")
+
+    monkeypatch.setattr(bing, "find_sid", find_sid)
+    monkeypatch.setattr(
+        bing.session,
+        "post",
+        lambda *_args, **_kwargs: pytest.fail("a blocked worker must not issue a POST"),
+    )
+    with pytest.raises(bing_module.BingForbiddenError):
+        bing.do_translate("hi")
+
+
+def _azure(
+    monkeypatch,
+    azure_responses,
+    bing_responses=(),
+    fallback=True,
+    model=None,
+):
+    settings = _settings(**(model or {}))
     settings.translate_engine_settings.azure_fallback_bing = fallback
     translator = AzureTranslator(settings, None)
     azure_calls = []
@@ -160,6 +234,97 @@ def test_throttling_also_falls_back(monkeypatch):
     )
     assert translator.do_translate("a") == "bing"
     assert len(azure_calls) == 1
+
+
+def test_azure_falls_back_to_the_configured_model_before_bing(monkeypatch):
+    translator, azure_calls, bing_calls = _azure(
+        monkeypatch,
+        [FakeResponse(status=403)],
+        model={
+            "azure_fallback_openai_base_url": ("https://2026669.xyz:63425/v1/"),
+            "azure_fallback_openai_api_key": "model-secret",
+            "azure_fallback_openai_model": "workbuddy-ai/hy4flash-free",
+        },
+    )
+    model_calls = []
+
+    def model_post(url, **kwargs):
+        model_calls.append((url, kwargs))
+        return _model_ok()
+
+    monkeypatch.setattr(
+        translator._fallback_model().session,
+        "post",
+        model_post,
+    )
+
+    assert translator.do_translate("你好") == "model"
+    assert len(azure_calls) == 1
+    assert len(model_calls) == 1
+    assert bing_calls == []
+    url, request = model_calls[0]
+    assert url == "https://2026669.xyz:63425/v1/chat/completions"
+    assert request["headers"]["Authorization"] == "Bearer model-secret"
+    assert request["json"]["model"] == "workbuddy-ai/hy4flash-free"
+    assert request["json"]["messages"][0]["role"] == "user"
+    assert "你好" in request["json"]["messages"][0]["content"]
+
+
+def test_model_429_is_retried_before_using_the_answer(monkeypatch):
+    translator, _, bing_calls = _azure(
+        monkeypatch,
+        [FakeResponse(status=403)],
+        model={
+            "azure_fallback_openai_base_url": "https://model.test/v1",
+            "azure_fallback_openai_api_key": "model-secret",
+            "azure_fallback_openai_model": "workbuddy-ai/hy4flash-free",
+        },
+    )
+    responses = [FakeResponse(status=429), _model_ok()]
+
+    def model_post(_url, **_kwargs):
+        return responses.pop(0)
+
+    monkeypatch.setattr(
+        translator._fallback_model().session,
+        "post",
+        model_post,
+    )
+
+    assert translator.do_translate("你好") == "model"
+    assert responses == []
+    assert bing_calls == []
+
+
+def test_model_failure_uses_bing_and_temporarily_skips_the_broken_model(
+    monkeypatch,
+):
+    translator, _, bing_calls = _azure(
+        monkeypatch,
+        [FakeResponse(status=403)],
+        [_bing_ok(), _bing_ok()],
+        model={
+            "azure_fallback_openai_base_url": "https://model.test/v1",
+            "azure_fallback_openai_api_key": "model-secret",
+            "azure_fallback_openai_model": "workbuddy-ai/hy4flash-free",
+        },
+    )
+    model_calls = []
+
+    def model_post(_url, **_kwargs):
+        model_calls.append(1)
+        return FakeResponse(status=401)
+
+    monkeypatch.setattr(
+        translator._fallback_model().session,
+        "post",
+        model_post,
+    )
+
+    assert translator.do_translate("first") == "bing"
+    assert translator.do_translate("second") == "bing"
+    assert len(model_calls) == 1
+    assert len(bing_calls) == 2
 
 
 def test_server_errors_retry_then_fall_back(monkeypatch):

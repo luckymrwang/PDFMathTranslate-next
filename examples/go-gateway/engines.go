@@ -66,20 +66,30 @@ func availableEngines() map[string]map[string]string {
 }
 
 // bingSettings is the free "Bing" product. With an Azure Translator key it runs on Azure's
-// free tier (a stable official API) and falls back to scraping Bing when the monthly
-// quota is used up or Azure fails; without a key it is plain Bing as before.
+// free tier and falls back to an OpenAI-compatible model, then to scraping Bing. The model
+// API key stays server-side. Without an Azure key it remains plain Bing as before.
 func bingSettings() map[string]string {
 	key := os.Getenv("AZURE_TRANSLATOR_KEY")
 	if key == "" {
 		return map[string]string{"translate_engine_type": "Bing"}
 	}
-	return map[string]string{
+	settings := map[string]string{
 		"translate_engine_type": "Azure",
 		"azure_api_key":         key,
 		"azure_endpoint":        getenv("AZURE_TRANSLATOR_ENDPOINT", "https://api.cognitive.microsofttranslator.com"),
 		"azure_region":          getenv("AZURE_TRANSLATOR_REGION", "global"),
 		"azure_fallback_bing":   "true",
 	}
+	if fallbackKey := os.Getenv("AZURE_FALLBACK_API_KEY"); fallbackKey != "" {
+		settings["azure_fallback_openai_base_url"] = getenv(
+			"AZURE_FALLBACK_BASE_URL", "https://2026669.xyz:63425/v1",
+		)
+		settings["azure_fallback_openai_api_key"] = fallbackKey
+		settings["azure_fallback_openai_model"] = getenv(
+			"AZURE_FALLBACK_MODEL", "workbuddy-ai/hy4flash-free",
+		)
+	}
+	return settings
 }
 
 func (s *Server) handleEngines(w http.ResponseWriter, r *http.Request) {

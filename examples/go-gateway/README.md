@@ -35,6 +35,16 @@ Bing 默认可用。下列环境变量配置后会向小程序开放对应引擎
 
 模型名称与实际供应商版本可能发生变化，生产环境应核对对应模型 ID。Go 会覆盖客户端传来的 `translate_engine_settings`，避免客户端注入密钥或选择未开放模型。
 
+配置 `AZURE_TRANSLATOR_KEY` 后，小程序里的 Bing 选项按以下顺序降级：Azure Translator → OpenAI 兼容模型 → Bing 网页接口。模型密钥只在 Go 进程配置，不通过接口下发。
+
+| 变量 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `AZURE_FALLBACK_API_KEY` | 启用模型降级时必填 | — | 模型接口的 Bearer API Key（机密）；未配置时直接使用原有 Bing 网页降级 |
+| `AZURE_FALLBACK_BASE_URL` | 否 | `https://2026669.xyz:63425/v1` | OpenAI 兼容接口地址 |
+| `AZURE_FALLBACK_MODEL` | 否 | `workbuddy-ai/hy4flash-free` | 模型 ID |
+
+Bing 网页接口返回 HTTP 403 后，当前翻译轮次立即停止继续请求 Bing。Python 服务会在稍后重新执行翻译，已成功段落从持久化缓存读取，只请求失败段落。默认最多补翻 3 次，等待时间依次为 60、120、240 秒，可用 Python 服务环境变量 `PDF2ZH_INCOMPLETE_RETRIES`、`PDF2ZH_INCOMPLETE_RETRY_DELAY` 调整。仍不完整时任务返回 `incomplete_translation`，网关不会归档或向用户交付带漏翻的结果。
+
 > 安全：`WECHAT_APPSECRET` 与 `JWT_SECRET` 绝不要写进代码或日志；`session_key` 只保存在服务端。
 
 ### 对象存储（可选，用于结果转存 + 临时下载链接）

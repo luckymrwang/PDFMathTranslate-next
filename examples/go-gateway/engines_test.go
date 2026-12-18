@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -98,16 +99,22 @@ func TestDeepSeekBaseUrlForwarded(t *testing.T) {
 	}
 }
 
-func TestBingUsesAzureWithBingFallbackWhenKeyed(t *testing.T) {
+func TestBingUsesAzureModelAndBingFallbacksWhenKeyed(t *testing.T) {
 	t.Setenv("AZURE_TRANSLATOR_KEY", "azure-secret")
 	t.Setenv("AZURE_TRANSLATOR_REGION", "japaneast")
+	t.Setenv("AZURE_FALLBACK_API_KEY", "model-secret")
+	t.Setenv("AZURE_FALLBACK_BASE_URL", "")
+	t.Setenv("AZURE_FALLBACK_MODEL", "")
 	settings := availableEngines()["Bing"]
 	want := map[string]string{
-		"translate_engine_type": "Azure",
-		"azure_api_key":         "azure-secret",
-		"azure_endpoint":        "https://api.cognitive.microsofttranslator.com",
-		"azure_region":          "japaneast",
-		"azure_fallback_bing":   "true",
+		"translate_engine_type":          "Azure",
+		"azure_api_key":                  "azure-secret",
+		"azure_endpoint":                 "https://api.cognitive.microsofttranslator.com",
+		"azure_region":                   "japaneast",
+		"azure_fallback_bing":            "true",
+		"azure_fallback_openai_base_url": "https://2026669.xyz:63425/v1",
+		"azure_fallback_openai_api_key":  "model-secret",
+		"azure_fallback_openai_model":    "workbuddy-ai/hy4flash-free",
 	}
 	for k, v := range want {
 		if settings[k] != v {
@@ -116,7 +123,9 @@ func TestBingUsesAzureWithBingFallbackWhenKeyed(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	(&Server{}).handleEngines(w, httptest.NewRequest(http.MethodGet, "/api/engines", nil))
-	if !bytes.Contains(w.Body.Bytes(), []byte("Bing")) || bytes.Contains(w.Body.Bytes(), []byte("azure-secret")) {
+	if !bytes.Contains(w.Body.Bytes(), []byte("Bing")) ||
+		bytes.Contains(w.Body.Bytes(), []byte("azure-secret")) ||
+		bytes.Contains(w.Body.Bytes(), []byte("model-secret")) {
 		t.Fatalf("catalog must list Bing and hide the key: %s", w.Body.String())
 	}
 }
@@ -126,5 +135,16 @@ func TestBingStaysPlainWithoutAzureKey(t *testing.T) {
 	settings := availableEngines()["Bing"]
 	if len(settings) != 1 || settings["translate_engine_type"] != "Bing" {
 		t.Fatalf("unexpected Bing settings: %v", settings)
+	}
+}
+
+func TestBingSkipsModelFallbackWithoutItsKey(t *testing.T) {
+	t.Setenv("AZURE_TRANSLATOR_KEY", "azure-secret")
+	t.Setenv("AZURE_FALLBACK_API_KEY", "")
+	settings := availableEngines()["Bing"]
+	for key := range settings {
+		if strings.HasPrefix(key, "azure_fallback_openai_") {
+			t.Fatalf("unconfigured model fallback leaked into settings: %v", settings)
+		}
 	}
 }
