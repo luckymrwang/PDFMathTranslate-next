@@ -6,7 +6,6 @@ import unittest
 from pathlib import Path
 
 import pymupdf
-
 from pdf2zh_next.page_quality import assess_pdf_quality
 from pdf2zh_next.table_normalizer import normalize_tables_in_pdf
 

@@ -79,7 +79,11 @@ __cli_env_settings_model_fields = {
         ),
     )
     for k, v in SettingsModel.model_fields.items()
-    if k not in ("translate_engine_settings", "term_extraction_engine_settings")
+    if k not in (
+        "translate_engine_settings",
+        "term_extraction_engine_settings",
+        "term_extraction_fallback_engine_settings",
+    )
 }
 __cli_env_settings_model_fields.update(__translation_flag_fields)
 

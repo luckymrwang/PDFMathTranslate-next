@@ -8,7 +8,6 @@ from typing import Any
 
 import pymupdf
 
-
 _URL_PATTERN = re.compile(
     r"(?i)(?:https?://\S+|(?:www\.)?[a-z0-9-]+\.(?:com|org|net|co\.uk|gov|edu)(?:\.\w+)*)"
 )
