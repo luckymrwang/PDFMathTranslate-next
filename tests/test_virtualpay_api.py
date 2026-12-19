@@ -2,6 +2,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import patch
 
@@ -10,6 +11,46 @@ import pymupdf
 from pdf2zh_next import http_api as api
 
 REAL_RUN = api._run_translation
+
+
+class PageObservationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_dual_trial_observation_never_retries_or_blocks_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source.pdf"
+            dual = root / "dual.pdf"
+            with pymupdf.open() as document:
+                for _ in range(2):
+                    page = document.new_page(width=300, height=400)
+                    page.insert_text((10, 20), "Example text")
+                document.save(source)
+            with pymupdf.open() as document:
+                page = document.new_page(width=600, height=400)
+                page.insert_text((10, 20), "Example text")
+                document.save(dual)
+
+            async def stream(*_args):
+                yield {
+                    "type": "finish",
+                    "translate_result": SimpleNamespace(dual_pdf_path=dual),
+                }
+
+            settings = api._build_settings(
+                api.TranslateRequest(pages="1-1", only_include_translated_page=True), root
+            )
+            for reason in ("missing_target_text", "skipped"):
+                task = api.TaskState("check", source, root)
+                with (
+                    patch.object(api, "do_translate_async_stream", side_effect=stream) as run,
+                    self.assertLogs(api.logger, "WARNING") as logs,
+                ):
+                    await REAL_RUN(task, settings)
+                run.assert_called_once()
+                self.assertEqual(task.status, "finished")
+                self.assertIn(reason, str(logs.output))
+                self.assertNotIn("missing_page", str(logs.output))
+                if dual.exists():
+                    dual.unlink()
 
 
 class PaidPDFAPITest(unittest.IsolatedAsyncioTestCase):

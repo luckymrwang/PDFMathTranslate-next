@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import re
+import sys
 from dataclasses import asdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -131,6 +133,8 @@ def assess_pdf_quality(
     *,
     table_pages: set[int] | None = None,
     normalized_pages: set[int] | None = None,
+    dual: bool = False,
+    page_limit: int | None = None,
     require_normalized_tables: bool = True,
     retry_residual_ratio: float = 0.25,
     review_residual_ratio: float = 0.15,
@@ -142,7 +146,10 @@ def assess_pdf_quality(
     normalized_pages = normalized_pages or set()
     pages: list[PageQuality] = []
     try:
-        for page_index in range(source_doc.page_count):
+        count = source_doc.page_count
+        if page_limit is not None:
+            count = min(count, page_limit)
+        for page_index in range(count):
             page_number = page_index + 1
             source_text = source_doc[page_index].get_text()
             if page_index >= translated_doc.page_count:
@@ -155,7 +162,13 @@ def assess_pdf_quality(
                     )
                 )
                 continue
-            translated_text = translated_doc[page_index].get_text()
+            target = translated_doc[page_index]
+            clip = target.rect
+            if dual:
+                if abs(clip.width - 2 * source_doc[page_index].rect.width) > 2:
+                    raise ValueError("Unexpected bilingual page layout")
+                clip.x0 += clip.width / 2
+            translated_text = target.get_text(clip=clip)
             pages.append(
                 evaluate_page_quality(
                     source_text,
@@ -183,3 +196,16 @@ def assess_pdf_quality(
         "ok_pages": [page.page for page in pages if page.status == "ok"],
         "pages": [asdict(page) for page in pages],
     }
+
+
+if __name__ == "__main__":
+    source, output, layout, limit = sys.argv[1:]
+    report = assess_pdf_quality(
+        source, output, dual=layout == "dual", page_limit=int(limit) or None
+    )
+    issues = [
+        {"page": item["page"], "reasons": item["reasons"]}
+        for item in report["pages"]
+        if item["reasons"]
+    ]
+    print(json.dumps({"pages": report["processed_pages"], "issues": issues}))

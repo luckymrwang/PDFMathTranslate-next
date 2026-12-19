@@ -27,6 +27,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import uuid
@@ -325,6 +326,42 @@ def _serialize_event(event: dict[str, Any], task: TaskState) -> dict[str, Any]:
     return {"type": etype or "unknown"}
 
 
+async def _log_page_quality(task: TaskState, settings: SettingsModel, result: Any) -> None:
+    translation = settings.translation
+    if translation.lang_in.lower() != "en" or translation.lang_out.lower() not in (
+        "zh", "zh-cn", "zh-tw", "zh-hans", "zh-hant",
+    ):
+        return
+    limit = "0"
+    if settings.pdf.pages:
+        selected = re.fullmatch(r"1-([1-9][0-9]*)", settings.pdf.pages)
+        if not selected:
+            return
+        limit = selected.group(1)
+    mono = getattr(result, "mono_pdf_path", None)
+    output = mono or getattr(result, "dual_pdf_path", None)
+    if not output:
+        return
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "pdf2zh_next.page_quality",
+        str(task.input_path), str(output), "mono" if mono else "dual", limit,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=10)
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    if process.returncode:
+        raise RuntimeError("Page quality worker failed")
+    report = json.loads(stdout.splitlines()[-1])
+    if report["issues"]:
+        logger.warning("page_quality task=%s report=%s", task.task_id, report)
+    else:
+        logger.info("page_quality task=%s pages=%d", task.task_id, report["pages"])
+
+
 async def _run_translation(task: TaskState, settings: SettingsModel) -> None:
     """Drive do_translate_async_stream and publish serialized events."""
     if task.scanned:
@@ -366,6 +403,16 @@ async def _run_translation(task: TaskState, settings: SettingsModel) -> None:
                                     # Let the translation subprocess finish and
                                     # close its pipe before starting the next round.
                                     continue
+                                try:
+                                    await _log_page_quality(
+                                        task, settings, event.get("translate_result")
+                                    )
+                                except Exception as error:
+                                    logger.warning(
+                                        "page_quality skipped task=%s reason=%s",
+                                        task.task_id,
+                                        type(error).__name__,
+                                    )
                             task.publish(_serialize_event(event, task))
                             if event_type == "finish":
                                 terminal = True
