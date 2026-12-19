@@ -149,7 +149,7 @@ func TestBingSkipsModelFallbackWithoutItsKey(t *testing.T) {
 	}
 }
 
-func TestBingSubmitForwardsTermExtractionModel(t *testing.T) {
+func TestBingSubmitSkipsAutomaticTermExtraction(t *testing.T) {
 	t.Setenv("AZURE_TRANSLATOR_KEY", "")
 	t.Setenv("AZURE_FALLBACK_API_KEY", "model-secret")
 	t.Setenv("AZURE_FALLBACK_BASE_URL", "")
@@ -159,12 +159,8 @@ func TestBingSubmitForwardsTermExtractionModel(t *testing.T) {
 		if err := json.Unmarshal([]byte(r.FormValue("data")), &data); err != nil {
 			t.Errorf("invalid forwarded data: %v", err)
 		}
-		termSettings, _ := data["term_extraction_engine_settings"].(map[string]any)
-		if termSettings["translate_engine_type"] != "OpenAI" ||
-			termSettings["openai_api_key"] != "model-secret" ||
-			termSettings["openai_base_url"] != "https://2026669.xyz:63425/v1" ||
-			termSettings["openai_model"] != "workbuddy-ai/hy4flash-free" {
-			t.Errorf("wrong term extraction settings: %v", termSettings)
+		if _, exists := data["term_extraction_engine_settings"]; exists {
+			t.Error("Bing must not forward a term extraction model")
 		}
 		_, _ = io.WriteString(w, `{"id":"job-1"}`)
 	}))
@@ -185,15 +181,5 @@ func TestBingSubmitForwardsTermExtractionModel(t *testing.T) {
 	srv.handleTranslateSubmit(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("submit failed: status=%d body=%s", w.Code, w.Body.String())
-	}
-}
-
-func TestOtherEnginesDoNotAddBingTermExtractionModel(t *testing.T) {
-	t.Setenv("AZURE_FALLBACK_API_KEY", "model-secret")
-	if termExtractionSettingsFor("GPT-6") != nil {
-		t.Fatal("non-Bing engine must retain its existing term extraction behavior")
-	}
-	if termExtractionSettingsFor("Bing") == nil {
-		t.Fatal("Bing must receive the configured term extraction model")
 	}
 }

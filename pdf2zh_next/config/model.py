@@ -13,7 +13,6 @@ from pdf2zh_next.config.translate_engine_model import (
 )
 from pdf2zh_next.config.translate_engine_model import TRANSLATION_ENGINE_METADATA_MAP
 from pdf2zh_next.config.translate_engine_model import TRANSLATION_ENGINE_SETTING_TYPE
-from pdf2zh_next.config.translate_engine_model import OpenAISettings
 
 log = logging.getLogger(__name__)
 
@@ -340,37 +339,9 @@ class SettingsModel(BaseModel):
             # Default behavior: follow main engine if it supports LLM, otherwise disable auto term extraction
             if main_metadata and main_metadata.support_llm:
                 self.term_extraction_engine_settings = self.translate_engine_settings
-            else:
-                fallback_model = getattr(
-                    self.translate_engine_settings,
-                    "azure_fallback_openai_model",
-                    None,
-                )
-                fallback_api_key = getattr(
-                    self.translate_engine_settings,
-                    "azure_fallback_openai_api_key",
-                    None,
-                )
-                fallback_base_url = getattr(
-                    self.translate_engine_settings,
-                    "azure_fallback_openai_base_url",
-                    None,
-                )
-                if fallback_model and fallback_api_key:
-                    self.term_extraction_engine_settings = validate_term_engine(
-                        OpenAISettings(
-                            openai_base_url=fallback_base_url or None,
-                            openai_api_key=fallback_api_key,
-                            openai_model=fallback_model,
-                        ),
-                        "term_extraction_engine_settings",
-                    )
-                elif not self.translation.no_auto_extract_glossary:
-                    self.translation.no_auto_extract_glossary = True
-                    log.warning(
-                        "Current translation engine does not support LLM, "
-                        "automatic term extraction will be disabled."
-                    )
+            elif not self.translation.no_auto_extract_glossary:
+                self.translation.no_auto_extract_glossary = True
+                log.info("Automatic term extraction disabled for non-LLM engine")
 
         # Validate files
         for file in self.basic.input_files:

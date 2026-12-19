@@ -92,32 +92,6 @@ func bingSettings() map[string]string {
 	return settings
 }
 
-func bingTermExtractionSettings() map[string]string {
-	fallbackKey := os.Getenv("AZURE_FALLBACK_API_KEY")
-	if fallbackKey == "" {
-		return nil
-	}
-	return map[string]string{
-		"translate_engine_type": "OpenAI",
-		"openai_api_key":        fallbackKey,
-		"openai_base_url": getenv(
-			"AZURE_FALLBACK_BASE_URL",
-			"https://2026669.xyz:63425/v1",
-		),
-		"openai_model": getenv(
-			"AZURE_FALLBACK_MODEL",
-			"workbuddy-ai/hy4flash-free",
-		),
-	}
-}
-
-func termExtractionSettingsFor(engine string) map[string]string {
-	if engine == "Bing" {
-		return bingTermExtractionSettings()
-	}
-	return nil
-}
-
 func (s *Server) handleEngines(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")

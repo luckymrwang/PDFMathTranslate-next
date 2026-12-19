@@ -545,7 +545,7 @@ class OrderLevelEngineLockTest(unittest.TestCase):
         self.assertTrue(settings.translation.no_auto_extract_glossary)
         self.assertIsNone(settings.term_extraction_engine_settings)
 
-    def test_bing_product_reuses_fallback_model_for_term_extraction(self):
+    def test_bing_product_keeps_fallback_for_translation_only(self):
         settings = SettingsModel(
             translate_engine_settings={
                 "translate_engine_type": "Azure",
@@ -561,20 +561,13 @@ class OrderLevelEngineLockTest(unittest.TestCase):
 
         settings.validate_settings()
 
-        self.assertFalse(settings.translation.no_auto_extract_glossary)
+        self.assertTrue(settings.translation.no_auto_extract_glossary)
+        self.assertIsNone(settings.term_extraction_engine_settings)
+        self.assertIsNone(settings.term_extraction_fallback_engine_settings)
         self.assertEqual(
-            settings.term_extraction_engine_settings.translate_engine_type,
-            "OpenAI",
-        )
-        self.assertEqual(
-            settings.term_extraction_engine_settings.openai_model,
+            settings.translate_engine_settings.azure_fallback_openai_model,
             "workbuddy-ai/hy4flash-free",
         )
-        self.assertEqual(
-            settings.term_extraction_engine_settings.openai_base_url,
-            "https://model.test/v1",
-        )
-        self.assertIsNone(settings.term_extraction_fallback_engine_settings)
 
     def test_bing_order_uses_explicit_hy4flash_term_engine(self):
         settings = SettingsModel(

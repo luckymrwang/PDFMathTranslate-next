@@ -706,9 +706,6 @@ func (s *Server) submitPaidOrder(ctx context.Context, order PayOrder) (string, e
 	defer cancel()
 	params := map[string]any{"lang_in": order.LangIn, "lang_out": order.LangOut, "qps": 4,
 		"skip_image_translation": !order.TranslateFigures, "translate_engine_settings": settings}
-	if termSettings := termExtractionSettingsFor(order.Engine); termSettings != nil {
-		params["term_extraction_engine_settings"] = termSettings
-	}
 	outputParams(params, order.Output)
 	if order.Trial {
 		pages := order.PageCount()
