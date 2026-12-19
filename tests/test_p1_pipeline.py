@@ -356,7 +356,7 @@ class TerminologyQualityTest(unittest.TestCase):
             "term",
         )
         self.assertEqual(infer_glossary_category("Part 2", "第二部分"), "term")
-        self.assertEqual(infer_glossary_category("Jun 2026", "2026年6月"), "term")
+        self.assertEqual(infer_glossary_category("Jun 2026", "2026 年 6 月"), "term")
 
     def test_flags_literal_brand_translation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -369,7 +369,7 @@ class TerminologyQualityTest(unittest.TestCase):
                 ["Mixue Ice-Cream & Tea opened stores. Goodme is a competitor."],
             )
             _make_pdf(good, ["蜜雪冰城开了门店。古茗是竞争对手。"])
-            _make_pdf(bad, ["Mixue冰淇淋与茶开了门店。古茗是竞争对手。"])
+            _make_pdf(bad, ["Mixue 冰淇淋与茶开了门店。古茗是竞争对手。"])
             terms = [
                 GlossaryTerm("Mixue Ice-Cream & Tea", "蜜雪冰城", "brand"),
                 GlossaryTerm("Goodme", "古茗", "brand"),

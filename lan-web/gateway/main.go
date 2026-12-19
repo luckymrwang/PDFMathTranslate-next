@@ -16,6 +16,7 @@ import (
 
 // Server holds the gateway dependencies.
 type Server struct {
+	scanMessage atomic.Pointer[scanMessage]
 	prepared    preparedFiles
 	cfg         *Config
 	wx          *WeChatClient
