@@ -273,21 +273,38 @@ def _translate_wrapper(
                             }
                             if sum(token_usage["term"].values()) == 0:
                                 token_usage.pop("term")
+                        shared_term_usage = None
                         if (
                             "main" in token_usage
                             and "term" in token_usage
                             and config.term_extraction_translator
-                            and config.term_extraction_translator == config.translator
                         ):
-                            # 如果术语翻译器和主翻译器是同一个实例，避免重复计算
-                            term_usage = token_usage["term"]
+                            if (
+                                config.term_extraction_translator
+                                == config.translator
+                            ):
+                                shared_term_usage = token_usage["term"]
+                            else:
+                                shared_usage_fn = getattr(
+                                    config.term_extraction_translator,
+                                    "shared_main_usage",
+                                    None,
+                                )
+                                if callable(shared_usage_fn):
+                                    shared_term_usage = shared_usage_fn()
+                        if shared_term_usage:
                             main_usage = token_usage["main"]
-                            main_usage["total"] -= term_usage["total"]
-                            main_usage["prompt"] -= term_usage["prompt"]
-                            main_usage["completion"] -= term_usage["completion"]
-                            main_usage["cache_hit_prompt"] -= term_usage[
-                                "cache_hit_prompt"
-                            ]
+                            for main_key, term_key in (
+                                ("total", "total"),
+                                ("prompt", "prompt"),
+                                ("completion", "completion"),
+                                ("cache_hit_prompt", "cache_hit_prompt"),
+                            ):
+                                main_usage[main_key] = max(
+                                    0,
+                                    main_usage[main_key]
+                                    - shared_term_usage.get(term_key, 0),
+                                )
 
                         event["token_usage"] = token_usage
                         # Paragraphs left in the source language because the
@@ -296,6 +313,8 @@ def _translate_wrapper(
                         event["untranslated_paragraphs"] = getattr(
                             config.translator, "untranslated_count", 0
                         )
+                        event["engine_usage"] = config.translator.engine_usage_snapshot()
+                        event["dynamic_glossary"] = _native_report(config)
                         pipe_progress_send.send(event)
                         break
                     pipe_progress_send.send(event)
@@ -556,6 +575,22 @@ def _get_glossaries(settings: SettingsModel) -> list[Glossary] | None:
     return glossaries
 
 
+def _native_report(config):
+    glossary = config.shared_context_cross_split_part.auto_extracted_glossary
+    report = {
+        "provider": "babeldoc",
+        "enabled": config.auto_extract_glossary,
+        "count": len(glossary.entries) if glossary else 0,
+    }
+    term_translator = config.get_term_extraction_translator()
+    diagnostics = getattr(term_translator, "diagnostics", None)
+    if callable(diagnostics):
+        report["term_extraction"] = diagnostics(
+            auto_extract_enabled=config.auto_extract_glossary
+        )
+    return report
+
+
 def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfig:
     if not isinstance(settings, SettingsModel):
         raise ValueError(f"{type(settings)} is not SettingsModel")
@@ -563,11 +598,12 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
     if translator is None:
         raise ValueError("No translator found")
 
-    if (
+    if settings.translation.no_auto_extract_glossary:
+        term_extraction_translator = None
+    elif (
         settings.term_extraction_engine_settings == settings.translate_engine_settings
         and settings.translation.term_qps == settings.translation.qps
     ):
-        term_extraction_translator = translator
         if recommended_qps := getattr(translator, "pdf2zh_next_recommended_qps", None):
             settings.translation.term_qps = recommended_qps
             logger.info(f"Updated term qps to {recommended_qps}")
@@ -578,6 +614,10 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
             logger.info(
                 f"Updated term pool max workers to {recommended_pool_max_workers}"
             )
+        term_extraction_translator = get_term_translator(
+            settings,
+            primary_override=translator,
+        )
     else:
         term_extraction_translator = get_term_translator(settings)
 
@@ -656,7 +696,11 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
             and not settings.pdf.skip_image_translation
         ),
         pool_max_workers=settings.translation.pool_max_workers,
-        auto_extract_glossary=not settings.translation.no_auto_extract_glossary,
+        auto_extract_glossary=(
+            term_extraction_translator is not None
+            and getattr(term_extraction_translator, "should_auto_extract", True)
+        ),
+        save_auto_extracted_glossary=settings.translation.save_auto_extracted_glossary,
         primary_font_family=settings.translation.primary_font_family,
         only_include_translated_page=settings.pdf.only_include_translated_page,
         # BabelDOC v0.5.1 new options
@@ -669,6 +713,7 @@ def create_babeldoc_config(settings: SettingsModel, file: Path) -> BabelDOCConfi
         term_extraction_translator=term_extraction_translator,
         term_pool_max_workers=settings.translation.term_pool_max_workers,
     )
+    translator.bind_glossary_config(babeldoc_config)
     return babeldoc_config
 
 
@@ -701,6 +746,9 @@ async def do_translate_async_stream(
 
     try:
         async for event in translate_func():
+            if settings.basic.debug and event.get("type") == "finish":
+                event["engine_usage"] = babeldoc_config.translator.engine_usage_snapshot()
+                event["dynamic_glossary"] = _native_report(babeldoc_config)
             yield event
             if settings.basic.debug:
                 logger.debug(event)

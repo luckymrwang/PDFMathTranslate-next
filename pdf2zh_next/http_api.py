@@ -118,6 +118,8 @@ class TranslateRequest(BaseModel):
     watermark_output_mode: Literal["watermarked", "no_watermark", "both"] = Field(
         default="no_watermark"
     )
+    term_extraction_engine_settings: dict[str, Any] | None = None
+    term_extraction_fallback_engine_settings: dict[str, Any] | None = None
     translate_engine_settings: dict[str, Any] = Field(
         default_factory=lambda: {"translate_engine_type": "Google"}
     )
@@ -141,6 +143,8 @@ class TaskState:
     dual_path: Path | None = None
     total_seconds: float | None = None
     token_usage: dict[str, Any] = field(default_factory=dict)
+    engine_usage: dict[str, Any] = field(default_factory=dict)
+    dynamic_glossary: dict[str, Any] = field(default_factory=dict)
     # Paragraphs the translator failed on, left in the source language.
     untranslated_paragraphs: int = 0
     done: bool = False
@@ -208,6 +212,10 @@ def _default_min_text_length(lang_in: str) -> int:
 def _build_settings(req: TranslateRequest, output_dir: Path) -> SettingsModel:
     settings = SettingsModel(
         translate_engine_settings=req.translate_engine_settings,
+        term_extraction_engine_settings=req.term_extraction_engine_settings,
+        term_extraction_fallback_engine_settings=(
+            req.term_extraction_fallback_engine_settings
+        ),
     )
     settings.translation.lang_in = req.lang_in
     settings.translation.lang_out = req.lang_out
@@ -277,6 +285,8 @@ def _serialize_event(event: dict[str, Any], task: TaskState) -> dict[str, Any]:
         task.dual_path = Path(dual) if dual else None
         task.total_seconds = getattr(result, "total_seconds", None)
         task.token_usage = event.get("token_usage", {}) or {}
+        task.engine_usage = event.get("engine_usage", {}) or {}
+        task.dynamic_glossary = event.get("dynamic_glossary", {}) or {}
         task.untranslated_paragraphs = int(event.get("untranslated_paragraphs") or 0)
         task.status = "finished"
         task.progress = 100.0
@@ -286,6 +296,8 @@ def _serialize_event(event: dict[str, Any], task: TaskState) -> dict[str, Any]:
             "mono_url": f"/v1/translate/{task.task_id}/mono" if mono else None,
             "dual_url": f"/v1/translate/{task.task_id}/dual" if dual else None,
             "token_usage": task.token_usage,
+            "engine_usage": task.engine_usage,
+            "dynamic_glossary": task.dynamic_glossary,
             "untranslated_paragraphs": task.untranslated_paragraphs,
         }
 
@@ -883,6 +895,8 @@ async def get_status(task_id: str) -> dict[str, Any]:
         "error_type": task.error_type,
         "total_seconds": task.total_seconds,
         "token_usage": task.token_usage,
+        "engine_usage": task.engine_usage,
+        "dynamic_glossary": task.dynamic_glossary,
         "untranslated_paragraphs": task.untranslated_paragraphs,
         "mono_url": f"/v1/translate/{task.task_id}/mono" if task.mono_path else None,
         "dual_url": f"/v1/translate/{task.task_id}/dual" if task.dual_path else None,

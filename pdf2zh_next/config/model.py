@@ -13,6 +13,7 @@ from pdf2zh_next.config.translate_engine_model import (
 )
 from pdf2zh_next.config.translate_engine_model import TRANSLATION_ENGINE_METADATA_MAP
 from pdf2zh_next.config.translate_engine_model import TRANSLATION_ENGINE_SETTING_TYPE
+from pdf2zh_next.config.translate_engine_model import OpenAISettings
 
 log = logging.getLogger(__name__)
 
@@ -239,6 +240,13 @@ class SettingsModel(BaseModel):
         description="Term extraction translation engine settings",
         discriminator="translate_engine_type",
     )
+    term_extraction_fallback_engine_settings: (
+        TERM_EXTRACTION_ENGINE_SETTING_TYPE | None
+    ) = Field(
+        default=None,
+        description="Fallback LLM settings for automatic term extraction",
+        discriminator="translate_engine_type",
+    )
 
     def clone(self) -> SettingsModel:
         return self.model_copy(deep=True)
@@ -291,36 +299,73 @@ class SettingsModel(BaseModel):
         main_engine_type = self.translate_engine_settings.translate_engine_type
         main_metadata = TRANSLATION_ENGINE_METADATA_MAP.get(main_engine_type)
 
-        if self.term_extraction_engine_settings is not None:
-            term_engine_type = (
-                self.term_extraction_engine_settings.translate_engine_type
-            )
+        def validate_term_engine(config, field_name: str):
+            if config is None:
+                return None
+            term_engine_type = config.translate_engine_type
             term_metadata = TRANSLATION_ENGINE_METADATA_MAP.get(term_engine_type)
             if not term_metadata or not term_metadata.support_llm:
                 raise ValueError(
-                    f"Term extraction engine {term_engine_type} must support LLM"
+                    f"{field_name} engine {term_engine_type} must support LLM"
                 )
-            # Validate and transform term extraction engine if necessary
-            if hasattr(self.term_extraction_engine_settings, "validate_settings"):
-                self.term_extraction_engine_settings.validate_settings()
-            if hasattr(self.term_extraction_engine_settings, "transform"):
-                from_type = self.term_extraction_engine_settings.translate_engine_type
-                self.term_extraction_engine_settings = (
-                    self.term_extraction_engine_settings.transform()
-                )
-                to_type = self.term_extraction_engine_settings.translate_engine_type
-                log.info(
-                    f"Transformed term_extraction_engine_settings: {from_type} -> {to_type}"
-                )
-                if hasattr(self.term_extraction_engine_settings, "validate_settings"):
-                    self.term_extraction_engine_settings.validate_settings()
-        else:
+            if hasattr(config, "validate_settings"):
+                config.validate_settings()
+            if hasattr(config, "transform"):
+                from_type = config.translate_engine_type
+                config = config.transform()
+                to_type = config.translate_engine_type
+                log.info(f"Transformed {field_name}: {from_type} -> {to_type}")
+                if hasattr(config, "validate_settings"):
+                    config.validate_settings()
+            return config
+
+        self.term_extraction_engine_settings = validate_term_engine(
+            self.term_extraction_engine_settings,
+            "term_extraction_engine_settings",
+        )
+        self.term_extraction_fallback_engine_settings = validate_term_engine(
+            self.term_extraction_fallback_engine_settings,
+            "term_extraction_fallback_engine_settings",
+        )
+
+        if (
+            self.term_extraction_engine_settings is None
+            and self.term_extraction_fallback_engine_settings is not None
+        ):
+            self.term_extraction_engine_settings = (
+                self.term_extraction_fallback_engine_settings
+            )
+            self.term_extraction_fallback_engine_settings = None
+        elif self.term_extraction_engine_settings is None:
             # Default behavior: follow main engine if it supports LLM, otherwise disable auto term extraction
             if main_metadata and main_metadata.support_llm:
                 self.term_extraction_engine_settings = self.translate_engine_settings
             else:
-                self.term_extraction_engine_settings = None
-                if not self.translation.no_auto_extract_glossary:
+                fallback_model = getattr(
+                    self.translate_engine_settings,
+                    "azure_fallback_openai_model",
+                    None,
+                )
+                fallback_api_key = getattr(
+                    self.translate_engine_settings,
+                    "azure_fallback_openai_api_key",
+                    None,
+                )
+                fallback_base_url = getattr(
+                    self.translate_engine_settings,
+                    "azure_fallback_openai_base_url",
+                    None,
+                )
+                if fallback_model and fallback_api_key:
+                    self.term_extraction_engine_settings = validate_term_engine(
+                        OpenAISettings(
+                            openai_base_url=fallback_base_url or None,
+                            openai_api_key=fallback_api_key,
+                            openai_model=fallback_model,
+                        ),
+                        "term_extraction_engine_settings",
+                    )
+                elif not self.translation.no_auto_extract_glossary:
                     self.translation.no_auto_extract_glossary = True
                     log.warning(
                         "Current translation engine does not support LLM, "

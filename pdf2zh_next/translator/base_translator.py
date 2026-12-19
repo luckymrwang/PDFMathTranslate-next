@@ -4,8 +4,15 @@ import re
 import threading
 from abc import ABC
 from abc import abstractmethod
+from collections import Counter
+from typing import Any
 
 from pdf2zh_next.config.model import SettingsModel
+from pdf2zh_next.glossary_support import GlossaryTerm
+from pdf2zh_next.glossary_support import dedupe_glossary_terms
+from pdf2zh_next.glossary_support import glossary_fingerprint
+from pdf2zh_next.glossary_support import protect_glossary_terms
+from pdf2zh_next.glossary_support import restore_glossary_terms
 from pdf2zh_next.translator.base_rate_limiter import BaseRateLimiter
 from pdf2zh_next.translator.cache import TranslationCache
 
@@ -57,6 +64,19 @@ class BaseTranslator(ABC):
         # later successful call for the same text (a retry) clears it.
         self._failed_texts: set[str] = set()
         self._failed_lock = threading.Lock()
+        self._glossary_terms: list[GlossaryTerm] = []
+        self._glossary_config = None
+        self.glossary_restore_count = 0
+        self.glossary_unresolved_count = 0
+        self._glossary_lock = threading.Lock()
+        self._tracks_actual_engine = False
+        self.actual_engine_usage: Counter[str] = Counter()
+        self.engine_fallback_events: list[dict[str, Any]] = []
+        self._engine_lock_snapshot: dict[str, Any] = {
+            "locked": False,
+            "reason": None,
+        }
+        self._engine_lock = threading.Lock()
 
     @property
     def untranslated_count(self) -> int:
@@ -71,6 +91,104 @@ class BaseTranslator(ABC):
                 self._failed_texts.add(text)
             else:
                 self._failed_texts.discard(text)
+
+    def set_glossary_terms(self, terms: list[GlossaryTerm]) -> None:
+        """Apply the same document glossary to every translator implementation."""
+        entries = dedupe_glossary_terms(terms)
+        self._glossary_terms = entries
+        self.add_cache_impact_parameters(
+            "glossary",
+            (
+                f"{glossary_fingerprint(entries)}:match-v2"
+                if entries
+                else "none"
+            ),
+        )
+
+    def bind_glossary_config(self, config):
+        self._glossary_config = config
+
+    def _active_terms(self, text):
+        if self._glossary_config is None:
+            return self._glossary_terms
+        context = self._glossary_config.shared_context_cross_split_part
+        return [
+            GlossaryTerm(source, target)
+            for glossary in context.get_glossaries()
+            for source, target in glossary.get_active_entries_for_text(text)
+        ]
+
+    def record_actual_engine(
+        self,
+        engine: str,
+        *,
+        fallback_reason: str | None = None,
+    ) -> None:
+        with self._engine_lock:
+            self.actual_engine_usage[engine] += 1
+            if fallback_reason:
+                self.engine_fallback_events.append(
+                    {
+                        "engine": engine,
+                        "reason": fallback_reason,
+                    }
+                )
+
+    def record_fallback_event(
+        self,
+        reason: str,
+        *,
+        engine: str | None = None,
+    ) -> None:
+        with self._engine_lock:
+            self.engine_fallback_events.append(
+                {
+                    "engine": engine,
+                    "reason": reason,
+                }
+            )
+
+    def set_engine_lock_state(
+        self,
+        *,
+        locked: bool,
+        reason: str | None,
+    ) -> None:
+        with self._engine_lock:
+            self._engine_lock_snapshot = {
+                "locked": locked,
+                "reason": reason,
+            }
+
+    def engine_usage_snapshot(self) -> dict[str, Any]:
+        with self._engine_lock:
+            fallback_events = list(self.engine_fallback_events)
+            usage = dict(self.actual_engine_usage)
+            lock_state = dict(self._engine_lock_snapshot)
+        return {
+            "usage": usage,
+            "fallback_events": fallback_events,
+            "engine_lock": lock_state,
+            "glossary_restored": self.glossary_restore_count,
+            "glossary_unresolved": self.glossary_unresolved_count,
+        }
+
+    def reset_engine_usage_stats(self) -> None:
+        """Clear the constructor health-check call while keeping any engine lock."""
+        with self._engine_lock:
+            self.actual_engine_usage.clear()
+            self.engine_fallback_events.clear()
+        self.glossary_restore_count = 0
+        self.glossary_unresolved_count = 0
+
+    def _translate_with_glossary(self, text, rate_limit_params, terms):
+        protected, replacements = protect_glossary_terms(text, terms)
+        translated = self.do_translate(protected, rate_limit_params)
+        restored = restore_glossary_terms(translated, replacements)
+        with self._glossary_lock:
+            self.glossary_restore_count += restored.restored
+            self.glossary_unresolved_count += len(restored.missing)
+        return restored.text
 
     def __del__(self):
         with contextlib.suppress(Exception):
@@ -105,18 +223,25 @@ class BaseTranslator(ABC):
 
     def _translate(self, text, ignore_cache, rate_limit_params):
         self.translate_call_count += 1
+        terms = self._active_terms(text)
+        cache_key = f"{glossary_fingerprint(terms)}:{text}" if terms else text
         if not (self.ignore_cache or ignore_cache):
             try:
-                cache = self.cache.get(text)
+                cache = self.cache.get(cache_key)
                 if cache is not None:
                     self.translate_cache_call_count += 1
                     return cache
             except Exception as e:
                 logger.debug(f"try get cache failed, ignore it: {e}")
         self.rate_limiter.wait(rate_limit_params)
-        translation = self.do_translate(text, rate_limit_params)
+        if terms:
+            translation = self._translate_with_glossary(text, rate_limit_params, terms)
+        else:
+            translation = self.do_translate(text, rate_limit_params)
+        if not self._tracks_actual_engine:
+            self.record_actual_engine(self.name)
         if not (self.ignore_cache or ignore_cache):
-            self.cache.set(text, translation)
+            self.cache.set(cache_key, translation)
         return translation
 
     def llm_translate(self, text, ignore_cache=False, rate_limit_params: dict = None):
@@ -136,6 +261,8 @@ class BaseTranslator(ABC):
                 logger.debug(f"try get cache failed, ignore it: {e}")
         self.rate_limiter.wait(rate_limit_params)
         translation = self.do_llm_translate(text, rate_limit_params)
+        if not self._tracks_actual_engine:
+            self.record_actual_engine(self.name)
         if not (self.ignore_cache or ignore_cache):
             self.cache.set(text, translation)
         return translation

@@ -148,3 +148,52 @@ func TestBingSkipsModelFallbackWithoutItsKey(t *testing.T) {
 		}
 	}
 }
+
+func TestBingSubmitForwardsTermExtractionModel(t *testing.T) {
+	t.Setenv("AZURE_TRANSLATOR_KEY", "")
+	t.Setenv("AZURE_FALLBACK_API_KEY", "model-secret")
+	t.Setenv("AZURE_FALLBACK_BASE_URL", "")
+	t.Setenv("AZURE_FALLBACK_MODEL", "")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var data map[string]any
+		if err := json.Unmarshal([]byte(r.FormValue("data")), &data); err != nil {
+			t.Errorf("invalid forwarded data: %v", err)
+		}
+		termSettings, _ := data["term_extraction_engine_settings"].(map[string]any)
+		if termSettings["translate_engine_type"] != "OpenAI" ||
+			termSettings["openai_api_key"] != "model-secret" ||
+			termSettings["openai_base_url"] != "https://2026669.xyz:63425/v1" ||
+			termSettings["openai_model"] != "workbuddy-ai/hy4flash-free" {
+			t.Errorf("wrong term extraction settings: %v", termSettings)
+		}
+		_, _ = io.WriteString(w, `{"id":"job-1"}`)
+	}))
+	defer upstream.Close()
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, _ := mw.CreateFormFile("file", "sample.pdf")
+	_, _ = part.Write([]byte("%PDF-1.7\n"))
+	_ = mw.WriteField("data", `{"lang_in":"en","lang_out":"zh","engine":"Bing"}`)
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/translate", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req = req.WithContext(context.WithValue(req.Context(), ctxKeyOpenID, "openid-1"))
+	w := httptest.NewRecorder()
+	srv := &Server{pdf2zh: NewPdf2zhClient(upstream.URL), tasks: newTaskRegistry()}
+	srv.handleTranslateSubmit(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("submit failed: status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestOtherEnginesDoNotAddBingTermExtractionModel(t *testing.T) {
+	t.Setenv("AZURE_FALLBACK_API_KEY", "model-secret")
+	if termExtractionSettingsFor("GPT-6") != nil {
+		t.Fatal("non-Bing engine must retain its existing term extraction behavior")
+	}
+	if termExtractionSettingsFor("Bing") == nil {
+		t.Fatal("Bing must receive the configured term extraction model")
+	}
+}

@@ -138,6 +138,9 @@ func (s *Server) handleTranslateSubmit(w http.ResponseWriter, r *http.Request) {
 		"translate_engine_settings": settings,
 		"skip_image_translation":    true,
 	}
+	if termSettings := termExtractionSettingsFor(engine); termSettings != nil {
+		forward["term_extraction_engine_settings"] = termSettings
+	}
 	if skip, ok := data["skip_image_translation"].(bool); ok {
 		forward["skip_image_translation"] = skip
 	}

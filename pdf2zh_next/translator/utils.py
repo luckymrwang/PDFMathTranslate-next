@@ -10,6 +10,7 @@ from pdf2zh_next.config.translate_engine_model import TranslateEngineSettingErro
 from pdf2zh_next.translator.base_rate_limiter import BaseRateLimiter
 from pdf2zh_next.translator.base_translator import BaseTranslator
 from pdf2zh_next.translator.rate_limiter.qps_rate_limiter import QPSRateLimiter
+from pdf2zh_next.translator.term_extraction import ResilientTermTranslator
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +26,6 @@ def _create_translator_instance(
     settings: SettingsModel,
     translator_config,
     rate_limiter: BaseRateLimiter | None,
-    enforce_glossary_support: bool = True,
 ) -> (BaseTranslator, int | None, int | None):
     """Create translator instance from translator_config.
 
@@ -33,7 +33,6 @@ def _create_translator_instance(
         settings: Global settings model.
         translator_config: Concrete translation engine settings instance.
         rate_limiter: Rate limiter for this translator.
-        enforce_glossary_support: Whether to enforce glossary + LLM support check.
     """
     if isinstance(translator_config, NOT_SUPPORTED_TRANSLATION_ENGINE_SETTING_TYPE):
         raise TranslateEngineSettingError(
@@ -47,14 +46,6 @@ def _create_translator_instance(
             model_name = f"pdf2zh_next.translator.translator_impl.{translate_engine_type.lower()}"
             module = importlib.import_module(model_name)
 
-            if (
-                enforce_glossary_support
-                and settings.translation.glossaries
-                and not metadata.support_llm
-            ):
-                raise TranslateEngineSettingError(
-                    f"{translate_engine_type} does not support glossary. Please choose a different translator or remove the glossary."
-                )
             temp_settings = settings.model_copy()
             temp_settings.translate_engine_settings = translator_config
             translator = getattr(module, f"{translate_engine_type}Translator")(
@@ -71,6 +62,8 @@ def _create_translator_instance(
 
             # Health check: perform a short translation ignoring cache to validate translator availability
             translator.translate("Hello", ignore_cache=True)
+            if hasattr(translator, "reset_engine_usage_stats"):
+                translator.reset_engine_usage_stats()
             return translator, recommended_qps, recommended_pool_max_workers
 
     raise ValueError("No translator found")
@@ -85,7 +78,6 @@ def get_translator(settings: SettingsModel) -> BaseTranslator:
             settings=settings,
             translator_config=translator_config,
             rate_limiter=rate_limiter,
-            enforce_glossary_support=True,
         )
     )
     if recommended_qps:
@@ -97,32 +89,64 @@ def get_translator(settings: SettingsModel) -> BaseTranslator:
     return translator
 
 
-def get_term_translator(settings: SettingsModel) -> BaseTranslator | None:
+def get_term_translator(
+    settings: SettingsModel,
+    *,
+    primary_override: BaseTranslator | None = None,
+) -> BaseTranslator | ResilientTermTranslator | None:
     """Get term-extraction translator instance if configured.
 
     This translator uses a potentially different engine and separate rate limit
     from the main translation engine.
     """
-    translator_config = settings.term_extraction_engine_settings
-    if translator_config is None:
+    primary_config = settings.term_extraction_engine_settings
+    fallback_config = settings.term_extraction_fallback_engine_settings
+    if primary_config is None and fallback_config is None and primary_override is None:
         return None
 
     # Prefer dedicated term_qps, fallback to main qps when not set
     term_qps = settings.translation.term_qps or settings.translation.qps
-    rate_limiter = get_rate_limiter(term_qps)
+    startup_errors: list[str] = []
 
-    translator, recommended_qps, recommended_pool_max_workers = (
-        _create_translator_instance(
-            settings=settings,
-            translator_config=translator_config,
-            rate_limiter=rate_limiter,
-            enforce_glossary_support=False,
-        )
+    def create_backend(config, label: str):
+        if config is None:
+            return None
+        nonlocal term_qps
+        try:
+            translator, recommended_qps, recommended_pool_max_workers = (
+                _create_translator_instance(
+                    settings=settings,
+                    translator_config=config,
+                    rate_limiter=get_rate_limiter(term_qps),
+                )
+            )
+        except Exception as error:
+            message = " ".join(str(error).split())[:240]
+            startup_errors.append(f"{label}:{type(error).__name__}: {message}")
+            logger.warning(
+                "%s term extraction model unavailable: %s",
+                label.capitalize(),
+                error,
+            )
+            return None
+        if recommended_qps:
+            term_qps = recommended_qps
+            settings.translation.term_qps = recommended_qps
+            logger.info(f"Updated term qps to {recommended_qps}")
+        if recommended_pool_max_workers:
+            settings.translation.term_pool_max_workers = (
+                recommended_pool_max_workers
+            )
+            logger.info(
+                f"Updated term pool max workers to {recommended_pool_max_workers}"
+            )
+        return translator
+
+    primary = primary_override or create_backend(primary_config, "primary")
+    fallback = create_backend(fallback_config, "fallback")
+    return ResilientTermTranslator(
+        primary,
+        fallback,
+        main_translator=primary_override,
+        startup_errors=startup_errors,
     )
-    if recommended_qps:
-        settings.translation.term_qps = recommended_qps
-        logger.info(f"Updated term qps to {recommended_qps}")
-    if recommended_pool_max_workers:
-        settings.translation.term_pool_max_workers = recommended_pool_max_workers
-        logger.info(f"Updated term pool max workers to {recommended_pool_max_workers}")
-    return translator

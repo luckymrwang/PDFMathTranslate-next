@@ -66,7 +66,8 @@ class BingTranslator(BaseTranslator):
         self._sid_lock = threading.Lock()
         self.endpoint = "https://www.bing.com/translator"
         self.headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",  # noqa: E501
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",  # noqa: E501
+            "Accept-Language": "en-US,en;q=0.9",
         }
 
     def find_sid(self):
@@ -127,15 +128,21 @@ class BingTranslator(BaseTranslator):
             if _is_bing_forbidden():
                 raise BingForbiddenError("Bing web fallback is blocked for this round")
             response = self.session.post(
-                f"{url}ttranslatev3?IG={ig}&IID={iid}",
+                f"{url}ttranslatev3?isVertical=1&IG={ig}&IID={iid}",
                 data={
                     "fromLang": self.lang_in,
                     "to": self.lang_out,
                     "text": text,
                     "token": token,
                     "key": key,
+                    "tryFetchingGenderDebiasedTranslations": "true",
                 },
-                headers=self.headers,
+                headers={
+                    **self.headers,
+                    "Accept": "*/*",
+                    "Origin": "https://www.bing.com",
+                    "Referer": self.endpoint,
+                },
                 timeout=BING_TIMEOUT,
             )
             if response.status_code == 403:

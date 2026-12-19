@@ -245,6 +245,9 @@ class AzureTranslator(BaseTranslator):
         self._model_blocked_until = 0.0
         self._settings = settings
         self._rate_limiter = rate_limiter
+        self._tracks_actual_engine = True
+        self._order_fallback_locked = False
+        self._order_fallback_reason: str | None = None
         # Fallback results are stored under the azure cache key too, so a translation
         # the fallback produced is not paid for again on a rerun.
 
@@ -274,7 +277,9 @@ class AzureTranslator(BaseTranslator):
         )
         if model_configured and time.monotonic() >= self._model_blocked_until:
             try:
-                return self._fallback_model().do_translate(text)
+                translated = self._fallback_model().do_translate(text)
+                self.record_actual_engine("fallback_model")
+                return translated
             except Exception as e:
                 self._model_blocked_until = (
                     time.monotonic() + MODEL_FALLBACK_BLOCK_SECONDS
@@ -282,7 +287,17 @@ class AzureTranslator(BaseTranslator):
                 logger.warning(
                     f"Model fallback failed ({e!r}); using Bing web fallback"
                 )
-        return self._fallback().do_translate(text)
+        translated = self._fallback().do_translate(text)
+        self.record_actual_engine("bing_web")
+        return translated
+
+    def _lock_order_to_fallback(self, reason: str) -> bool:
+        if self._order_fallback_locked:
+            return False
+        self._order_fallback_locked = True
+        self._order_fallback_reason = reason
+        self.set_engine_lock_state(locked=True, reason=reason)
+        return True
 
     @retry(
         retry=retry_if_exception_type((requests.RequestException, AzureTransientError)),
@@ -319,20 +334,30 @@ class AzureTranslator(BaseTranslator):
         response.raise_for_status()
         translated = response.json()[0]["translations"][0]["text"]
         _record_recovery()
+        self.record_actual_engine("azure")
         return translated
 
     def do_translate(self, text, rate_limit_params: dict = None):
-        if self.fallback_to_bing and _is_blocked():
+        if self.fallback_to_bing and (
+            self._order_fallback_locked or _is_blocked()
+        ):
+            self._lock_order_to_fallback(
+                self._order_fallback_reason or "azure_global_block"
+            )
             return self._fallback_translate(text)
         try:
             return self._azure_translate(text)
         except AzureUnavailableError as e:
             if not self.fallback_to_bing:
                 raise
+            reason = f"azure_{e.status}" if e.status else "azure_unavailable"
+            newly_locked = self._lock_order_to_fallback(reason)
             if _block(e.block_seconds):
                 logger.warning(
-                    f"{e}; using fallback for the next {e.block_seconds // 60} minutes"
+                    f"{e}; locking this order to the fallback for the rest of the document"
                 )
+            if newly_locked:
+                self.record_fallback_event(reason)
             if (
                 e.status != 429
             ):  # throttling clears in a minute; not an outage to report
@@ -340,5 +365,8 @@ class AzureTranslator(BaseTranslator):
         except Exception as e:
             if not self.fallback_to_bing:
                 raise
+            newly_locked = self._lock_order_to_fallback("azure_transport_error")
+            if newly_locked:
+                self.record_fallback_event("azure_transport_error")
             logger.warning(f"Azure translation failed ({e!r}); using fallback")
         return self._fallback_translate(text)

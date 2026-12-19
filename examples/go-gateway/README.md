@@ -37,6 +37,8 @@ Bing 默认可用。下列环境变量配置后会向小程序开放对应引擎
 
 配置 `AZURE_TRANSLATOR_KEY` 后，小程序里的 Bing 选项按以下顺序降级：Azure Translator → OpenAI 兼容模型 → Bing 网页接口。模型密钥只在 Go 进程配置，不通过接口下发。
 
+Bing 产品的自动术语提取也使用 `AZURE_FALLBACK_*` 配置的 OpenAI 兼容模型。该模型不可用时只跳过术语提取，正文翻译继续；其他大模型引擎仍使用原有术语提取逻辑。
+
 | 变量 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `AZURE_FALLBACK_API_KEY` | 启用模型降级时必填 | — | 模型接口的 Bearer API Key（机密）；未配置时直接使用原有 Bing 网页降级 |
