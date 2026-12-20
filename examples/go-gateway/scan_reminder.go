@@ -15,6 +15,11 @@ import (
 	"time"
 )
 
+const (
+	paidFastReminderFen   = 400
+	paidFastReminderDelay = 5
+)
+
 func (s *Server) scanTemplate(order PayOrder, now int64) string {
 	start, delay := order.TranslationStartedAt, int64(45)
 	if order.Scanned || order.ScanWorker {
@@ -22,6 +27,9 @@ func (s *Server) scanTemplate(order PayOrder, now int64) string {
 		if start == 0 {
 			start = order.ScanQueuedAt
 		}
+	}
+	if !order.Trial && order.Total >= paidFastReminderFen {
+		delay = paidFastReminderDelay
 	}
 	if order.State != "submitted" || order.CreditReturned || order.Delivery != "" || start <= 0 || now-start < delay {
 		return ""

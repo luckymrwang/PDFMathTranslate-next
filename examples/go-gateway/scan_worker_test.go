@@ -626,6 +626,22 @@ func TestScanReminderDelay(t *testing.T) {
 			t.Fatal("ordinary delay")
 		}
 	}
+	order.Trial = false
+	order.Total = 399
+	if s.scanTemplate(order, 144) != "" || s.scanTemplate(order, 145) != "tpl" {
+		t.Fatal("under 4 yuan should keep ordinary delay")
+	}
+	order.Total = 400
+	if s.scanTemplate(order, 104) != "" || s.scanTemplate(order, 105) != "tpl" {
+		t.Fatal("4 yuan paid order should use 5s delay")
+	}
+	order.Scanned = true
+	order.ScanWorker = true
+	order.TranslationStartedAt = 0
+	order.ScanQueuedAt = 100
+	if s.scanTemplate(order, 104) != "" || s.scanTemplate(order, 105) != "tpl" {
+		t.Fatal("4 yuan scan order should use 5s delay")
+	}
 	order.Delivery = "failed"
 	if s.scanTemplate(order, 160) != "" {
 		t.Fatal("failed order reminder")
