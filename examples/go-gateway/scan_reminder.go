@@ -162,7 +162,8 @@ func (s *Server) notifyTranslationReady(id string) {
 	}
 }
 
-func (s *Server) sendScanReminder(o PayOrder) {
+func (s *Server) sendScanReminder(o PayOrder) { s.sendResultReminder(o, "") }
+func (s *Server) sendResultReminder(o PayOrder, remark string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	client := s.pay.client
@@ -180,7 +181,14 @@ func (s *Server) sendScanReminder(o PayOrder) {
 		log.Printf("scan reminder token unavailable order=%s", o.ID)
 		return
 	}
-	body, _ := json.Marshal(map[string]any{"touser": o.OpenID, "template_id": o.ScanReminder, "page": "pages/history/history?tab=orders", "data": msg.data(o)})
+	data := msg.data(o)
+	if remark != "" {
+		data[msg.fields["备注"]]["value"] = remark
+		if strings.HasPrefix(remark, "优化评估") {
+			data[msg.fields["翻译状态"]]["value"] = "评估完成"
+		}
+	}
+	body, _ := json.Marshal(map[string]any{"touser": o.OpenID, "template_id": o.ScanReminder, "page": "pages/history/history?tab=orders", "data": data})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.BaseURL+"/cgi-bin/message/subscribe/send?access_token="+url.QueryEscape(token), bytes.NewReader(body))
 	if err != nil {
 		return

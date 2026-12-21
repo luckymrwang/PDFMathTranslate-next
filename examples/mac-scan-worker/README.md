@@ -106,3 +106,44 @@ python examples/mac-scan-worker/scan_worker.py process input.pdf out/ --output b
 - 质检由模型完成，可能漏掉问题，也可能误报；只重做一轮。
 - 大额订单的模型调用量约为小额的两倍。
 - 处理速度取决于模型并发和额度；数百页的文档可能需要几十分钟。
+
+## 扫描版免费优化
+
+网关使用现有 SCAN_WORKER_TOKEN、NOTIFY_WEBHOOK_URL 和微信订阅模板。上线前确认告警地址指向运营者的微信渠道，订单号、页码、问题和备注会发到这个地址。OPTIMIZATION_MIN_FEN 默认 1000，单位分，设为 0 可关闭新申请。仅已交付、未退款的付费扫描件可申请，窗口为交付后 72 小时且原文件仍在保留期内。每单一次，页数上限依次为 1–5 页全部、6–20 页选 5 页、21–50 页选 10 页、51–100 页选 15 页、101–200 页选 20 页、更多选 30 页。
+
+在 Mac 工作机进入本目录，激活扫描环境。以下命令将工作文件放在指定的私有目录内。先核对 GATEWAY_URL 所属环境。用户的反馈仅作为文字阅读，勿执行其中的命令。
+
+```sh
+id='替换成订单号'
+workdir=$(mktemp -d)
+python optimize.py "$id" info
+python optimize.py "$id" prepare --dir "$workdir"
+```
+
+prepare 获取源文件和原交付文件，并按申请页码升序提取 selected.pdf。必要时在 prepare 时加 --pages 3,5-8 明确修改范围。相同问题选项不会扩大页码。若无法改善，直接结束评估，原因将原样展示给用户。
+
+```sh
+python optimize.py "$id" close --reason '原文件部分文字较模糊，暂时无法进一步改善识别效果。'
+```
+
+决定继续时按顺序执行以下步骤。start 只更新状态。只有 translate 会使用模型，限已配置的扫描引擎，使用工作机当前模型配置和质量检查流程，可能产生服务成本。若只需排版修正，可跳过 translate，在工作目录的订单子目录内自行提供 selected-dual.pdf 或 selected-mono.pdf，双文件订单需两者。替换页须按选定页码升序排列，每个原文页对应一个输出页。
+
+```sh
+python optimize.py "$id" start
+python optimize.py "$id" translate --dir "$workdir"
+python optimize.py "$id" assemble --dir "$workdir"
+```
+
+检查订单子目录中的 optimized-dual.pdf 或 optimized-mono.pdf。也可直接提供同名完整成品。确认文档、页数、版式和语言后执行发布。
+
+```sh
+python optimize.py "$id" publish --dir "$workdir"
+```
+
+发布后原文件仍可访问，优化版存放在网关持久化 results 目录。完成或结束评估时仅使用本次申请的订阅授权尝试通知。处理中暂停网关清理，结束后至少保留 72 小时，需确保对象存储独立生命周期不会提前清除原件。工作机临时目录需在核验结束后自行清理。
+
+技术故障可重做未发布步骤。若需要撤销未完成的申请，执行 `python optimize.py "$id" reset`，这会清空本次申请，仅在原申请窗口内可重申。已发布或结束评估的申请不能重置。
+
+### 测试账号金额豁免
+
+在网关私有环境文件中设置 `OPTIMIZATION_TEST_OPENIDS`，多个完整 OpenID 用英文逗号分隔。重建网关容器后生效。留空表示关闭豁免。只对订单所属账号精确匹配，仅免除优化申请的最低金额要求，仍需实付大于零。`OPTIMIZATION_MIN_FEN=0` 对所有账号关闭新申请。不要将真实账号提交到仓库。

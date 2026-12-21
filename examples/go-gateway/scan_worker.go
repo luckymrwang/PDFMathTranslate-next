@@ -187,6 +187,8 @@ func (s *Server) handleScanWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case strings.HasPrefix(action, "optimization/"):
+		s.optimizationAdmin(w, r, id, strings.TrimPrefix(action, "optimization/"))
 	case action == "source" && r.Method == http.MethodGet:
 		s.serveScanSource(w, r, id)
 	case action == "progress" && r.Method == http.MethodPost:
@@ -677,6 +679,14 @@ func (s *Server) reconcileScanQueue() {
 	now := time.Now()
 	oldestWait := int64(0)
 	for _, o := range s.pay.store.all() {
+		if a := o.Optimization; a.active() && optimizationPaid(o) && now.Unix()-a.Requested >= 86400 {
+			k := "opt:" + o.ID
+			last, _ := s.scanReminded.Load(k)
+			if t, ok := last.(int64); !ok || now.Unix()-t >= 86400 {
+				s.scanReminded.Store(k, now.Unix())
+				s.notify("优化申请已超过24小时", orderSummary(o)+"\n页码："+a.Pages)
+			}
+		}
 		if !scanWaiting(o) {
 			continue
 		}

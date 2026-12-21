@@ -503,7 +503,7 @@ func (s *Server) expireOrder(ctx context.Context, id string) error {
 	}
 	defer unlock()
 	order, ok := s.pay.store.get(id)
-	if !ok || time.Since(time.Unix(max(order.CreatedAt, order.DeliveredAt), 0)) < resultRetention() {
+	if !ok || (optimizationPaid(order) && order.Optimization.active()) || time.Since(time.Unix(max(order.CreatedAt, order.DeliveredAt), 0)) < resultRetention() || (order.Optimization.Finished > 0 && time.Since(time.Unix(order.Optimization.Finished, 0)) < 72*time.Hour) {
 		return nil
 	}
 	finished := order.Delivery == "archived" || order.Delivery == "failed" ||
@@ -524,7 +524,7 @@ func (s *Server) expireOrder(ctx context.Context, id string) error {
 			return err
 		}
 	}
-	for _, path := range []string{order.MonoFile, order.DualFile, order.FilePath, s.previewPath(order.ID)} {
+	for _, path := range []string{order.MonoFile, order.DualFile, order.FilePath, order.Optimization.Mono, order.Optimization.Dual, s.previewPath(order.ID)} {
 		if path != "" {
 			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 				return err
@@ -536,6 +536,7 @@ func (s *Server) expireOrder(ctx context.Context, id string) error {
 			current.Delivery = "expired"
 		}
 		current.MonoFile, current.DualFile, current.FilePath = "", "", ""
+		current.Optimization = Optimization{}
 		current.MonoKey, current.DualKey = "", ""
 		return nil
 	})
@@ -679,6 +680,20 @@ func (s *Server) handlePaidTask(w http.ResponseWriter, r *http.Request, order Pa
 		return true
 	}
 	switch {
+	case sub == "optimization":
+		s.optimization(w, r, order)
+	case r.Method == "GET" && (sub == "optimized-dual" || sub == "optimized-mono"):
+		a := order.Optimization
+		path := a.Dual
+		if sub == "optimized-mono" {
+			path = a.Mono
+		}
+		if !optimizationPaid(order) || a.State != "ready" || path == "" {
+			writeError(w, 404, "文件不可用")
+			return true
+		}
+		w.Header().Set("Content-Type", "application/pdf")
+		http.ServeFile(w, r, path)
 	case r.Method == http.MethodPost && sub == "reminder":
 		s.subscribeScan(w, r, order)
 	case r.Method == http.MethodDelete && sub == "":

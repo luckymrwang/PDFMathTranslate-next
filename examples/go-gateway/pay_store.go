@@ -214,6 +214,7 @@ type PayOrder struct {
 	// ScanLease is when the worker's claim expires (0 while waiting); ScanStage and
 	// ScanProgress mirror the worker's progress for the client.
 	TranslationStartedAt int64
+	Optimization         Optimization
 	ScanReminder         string // Stored under the original key for existing subscriptions.
 	ScanWorker           bool
 	ScanQueuedAt         int64
