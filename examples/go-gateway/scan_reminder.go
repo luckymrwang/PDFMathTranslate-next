@@ -16,7 +16,6 @@ import (
 )
 
 const (
-	paidFastReminderFen   = 400
 	paidFastReminderDelay = 5
 )
 
@@ -28,7 +27,9 @@ func (s *Server) scanTemplate(order PayOrder, now int64) string {
 			start = order.ScanQueuedAt
 		}
 	}
-	if !order.Trial && order.Total >= paidFastReminderFen {
+	// Any paid order gets the quick reminder. Trial and zero-total orders keep
+	// the normal delay so the existing free-flow behavior is unchanged.
+	if !order.Trial && order.Total > 0 {
 		delay = paidFastReminderDelay
 	}
 	if order.State != "submitted" || order.CreditReturned || order.Delivery != "" || start <= 0 || now-start < delay {

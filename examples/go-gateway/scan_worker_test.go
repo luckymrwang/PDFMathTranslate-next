@@ -628,19 +628,19 @@ func TestScanReminderDelay(t *testing.T) {
 	}
 	order.Trial = false
 	order.Total = 399
-	if s.scanTemplate(order, 144) != "" || s.scanTemplate(order, 145) != "tpl" {
-		t.Fatal("under 4 yuan should keep ordinary delay")
-	}
-	order.Total = 400
 	if s.scanTemplate(order, 104) != "" || s.scanTemplate(order, 105) != "tpl" {
-		t.Fatal("4 yuan paid order should use 5s delay")
+		t.Fatal("any paid order should use 5s delay")
+	}
+	order.Total = 0
+	if s.scanTemplate(order, 144) != "" || s.scanTemplate(order, 145) != "tpl" {
+		t.Fatal("zero-total order should keep ordinary delay")
 	}
 	order.Scanned = true
 	order.ScanWorker = true
 	order.TranslationStartedAt = 0
 	order.ScanQueuedAt = 100
 	if s.scanTemplate(order, 104) != "" || s.scanTemplate(order, 105) != "tpl" {
-		t.Fatal("4 yuan scan order should use 5s delay")
+		t.Fatal("paid scan order should use 5s delay")
 	}
 	order.Delivery = "failed"
 	if s.scanTemplate(order, 160) != "" {
