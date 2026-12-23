@@ -6,7 +6,7 @@ The gateway stores order metadata and referral balances in `VIRTUALPAY_DATA_DIR/
 
 A single gateway process owns a data directory. Do not run multiple gateways against it, edit the database while the gateway is running, or place it on a network filesystem. Order snapshots are cached in memory; SQL changes made outside the gateway are not picked up until restart.
 
-WAL mode, `synchronous=FULL`, foreign keys and a five-second busy timeout are enabled. Order creation and points debit commit together. First login, invitation binding, both rewards and daily cap checks commit together. Refund/platform-confirmed closure, credit return and the return marker commit together. Local cancellation retains the credit reservation because payment may arrive late.
+WAL mode, `synchronous=FULL`, foreign keys and a five-second busy timeout are enabled. Order creation and points debit commit together. First login binds a pending invitation and credits signup points. First successful delivery consumes that binding and checks daily and lifetime limits in the same transaction as the invitation bonus. Refund/platform-confirmed closure, credit return and the return marker commit together. Local cancellation retains the credit reservation because payment may arrive late.
 
 ## First startup and JSON migration
 
@@ -42,7 +42,7 @@ Every old order receives explicit `CreditPoints = CreditPages * 10`, preserving 
 and `referral_returns` so historical reservations return in the right units exactly once.
 The version marker prevents conversion on restart. Migration and returns do not consume earning caps.
 
-`points_logins` records first login, `referral_rewards` records invitation bindings,
+`points_logins` records first login, `pending_invites` holds first-login bindings, `referral_rewards` records rewarded invitations,
 `points_daily` tracks Beijing-day earning/claim status, and `points_ledger` has unique events for
 invites, daily claims, purchase debits and returns. Capped earning events have zero delta and
 cannot be replayed on another day. Old return markers remain authoritative.

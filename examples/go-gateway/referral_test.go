@@ -59,8 +59,8 @@ func TestFirstLoginRewardsAndBingPointsPurchases(t *testing.T) {
 	if err := s.pay.referrals.login("friend", view.Code, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if s.pay.referrals.credit("inviter") != 50 || s.pay.referrals.credit("friend") != 30 {
-		t.Fatal("first login rewards missing")
+	if s.pay.referrals.credit("inviter") != 0 || s.pay.referrals.credit("friend") != 30 {
+		t.Fatal("only the new user should earn points at login")
 	}
 	// Credit only covers standard translation; a fully covered order needs no payment.
 	if _, err := s.pay.referrals.db.Exec("UPDATE referral_users SET credit=150 WHERE openid='inviter'"); err != nil {
@@ -193,6 +193,20 @@ func TestReferralConfirmedClosureAndRefundReturnOnce(t *testing.T) {
 	}
 }
 
+func deliverInviteTestOrder(t *testing.T, s *Server, owner string, now time.Time) {
+	t.Helper()
+	id := fmt.Sprintf("%s-%d", owner, now.UnixNano())
+	if err := s.pay.store.add(PayOrder{ID: id, OpenID: owner, State: "submitted"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.pay.store.update(id, func(o *PayOrder) error {
+		o.Delivery, o.DeliveredAt, o.MonoFile = "archived", now.Unix(), "translated.pdf"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPointsLoginDailyCapAndChinaDay(t *testing.T) {
 	s := testPayServer(t)
 	now := time.Date(2026, 1, 1, 15, 59, 0, 0, time.UTC)
@@ -214,13 +228,19 @@ func TestPointsLoginDailyCapAndChinaDay(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if s.pay.referrals.credit("host") != 80 || s.pay.referrals.credit("friend") != 30 {
+	if s.pay.referrals.credit("host") != 30 || s.pay.referrals.credit("friend") != 30 {
 		t.Fatal("duplicate first login")
+	}
+	deliverInviteTestOrder(t, s, "friend", now)
+	deliverInviteTestOrder(t, s, "friend", now.Add(time.Second))
+	if s.pay.referrals.credit("host") != 80 {
+		t.Fatal("expected exactly one reward")
 	}
 	for i := 0; i < 10; i++ {
 		if err := s.pay.referrals.login(fmt.Sprint("friend", i), inviter.Code, now); err != nil {
 			t.Fatal(err)
 		}
+		deliverInviteTestOrder(t, s, fmt.Sprint("friend", i), now)
 	}
 	// Only the first two new users of the day earn the inviter a bonus.
 	if s.pay.referrals.credit("host") != signupPointsReward+inviteDailyLimit*invitePointsReward {
@@ -239,6 +259,7 @@ func TestPointsLoginDailyCapAndChinaDay(t *testing.T) {
 	if err := s.pay.referrals.login("friend0", inviter.Code, tomorrow); err != nil {
 		t.Fatal(err)
 	}
+	deliverInviteTestOrder(t, s, "friend9", tomorrow)
 	if s.pay.referrals.credit("host") != signupPointsReward+inviteDailyLimit*invitePointsReward+adPointsReward-100+adPointsReward {
 		t.Fatal("capped event replayed tomorrow")
 	}
@@ -272,6 +293,7 @@ func TestInviteLimits(t *testing.T) {
 			if err := r.login(fmt.Sprint("g", i, "-", j), host.Code, d); err != nil {
 				t.Fatal(err)
 			}
+			deliverInviteTestOrder(t, s, fmt.Sprint("g", i, "-", j), d)
 		}
 	}
 	// 5 days x 2 = 10 rewarded invitations, the total limit; every extra guest is ignored.
@@ -285,6 +307,7 @@ func TestInviteLimits(t *testing.T) {
 	if err := r.login("late", host.Code, day.AddDate(0, 0, 30)); err != nil {
 		t.Fatal(err)
 	}
+	deliverInviteTestOrder(t, s, "late", day.AddDate(0, 0, 30))
 	if invited() != inviteTotalLimit || r.credit("host") != inviteTotalLimit*invitePointsReward || r.credit("late") != signupPointsReward {
 		t.Fatal("over the total limit", invited(), r.credit("host"), r.credit("late"))
 	}
@@ -309,6 +332,13 @@ func TestPointsLoginRollbackAndKnownUsers(t *testing.T) {
 	if err := s.pay.referrals.login("friend", host.Code, now); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.pay.store.add(PayOrder{ID: "failed", OpenID: "friend", State: "submitted", Delivery: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	if s.pay.referrals.credit("host") != 0 {
+		t.Fatal("failed translation rewarded")
+	}
+	deliverInviteTestOrder(t, s, "friend", now)
 	if s.pay.referrals.credit("host") != 50 {
 		t.Fatal("failed login consumed invitation")
 	}
@@ -318,7 +348,8 @@ func TestPointsLoginRollbackAndKnownUsers(t *testing.T) {
 	if err := s.pay.referrals.login("known", host.Code, now); err != nil {
 		t.Fatal(err)
 	}
-	if s.pay.referrals.credit("known") != 30 {
+	deliverInviteTestOrder(t, s, "known", now)
+	if s.pay.referrals.credit("known") != 30 || s.pay.referrals.credit("host") != 50 {
 		t.Fatal("existing user invited")
 	}
 }
@@ -481,6 +512,7 @@ func TestPointsBalanceCapAndFullClaimRetry(t *testing.T) {
 	if err := r.login("friend-cap", host.Code, now); err != nil {
 		t.Fatal(err)
 	}
+	deliverInviteTestOrder(t, s, "friend-cap", now)
 	if r.credit("owner") != pointsBalanceLimit+invitePointsReward || r.credit("friend-cap") != 30 {
 		t.Fatal("invitation bonus should bypass the cap")
 	}

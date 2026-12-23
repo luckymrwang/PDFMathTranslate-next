@@ -635,6 +635,7 @@ func TestScanReminderDelay(t *testing.T) {
 	if s.scanTemplate(order, 144) != "" || s.scanTemplate(order, 145) != "tpl" {
 		t.Fatal("zero-total order should keep ordinary delay")
 	}
+	order.Total = 399
 	order.Scanned = true
 	order.ScanWorker = true
 	order.TranslationStartedAt = 0
@@ -645,5 +646,23 @@ func TestScanReminderDelay(t *testing.T) {
 	order.Delivery = "failed"
 	if s.scanTemplate(order, 160) != "" {
 		t.Fatal("failed order reminder")
+	}
+}
+
+func TestReminderPlacement(t *testing.T) {
+	s := new(Server)
+	for _, tc := range []struct {
+		order PayOrder
+		above bool
+	}{
+		{PayOrder{Total: 399}, true},
+		{PayOrder{Trial: true, Total: 399}, false},
+		{PayOrder{Total: 0}, false},
+	} {
+		out := map[string]any{}
+		s.addReminderStatus(out, tc.order)
+		if out["reminder_before_ads"] != tc.above {
+			t.Errorf("trial=%v total=%d: got %v", tc.order.Trial, tc.order.Total, out)
+		}
 	}
 }

@@ -775,8 +775,7 @@ func (s *Server) writePaidStatus(w http.ResponseWriter, r *http.Request, order P
 		return
 	}
 	writeProgress := func(out map[string]any) {
-		out["reminder_template"] = s.scanTemplate(order, time.Now().Unix())
-		out["reminder_enabled"] = order.ScanReminder != ""
+		s.addReminderStatus(out, order)
 		writeJSON(w, http.StatusOK, out)
 	}
 	pending := map[string]any{"id": taskID, "state": "queued", "stage": "正在翻译文档，请稍候", "progress": 0.0}

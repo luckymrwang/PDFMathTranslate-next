@@ -180,7 +180,8 @@ async function run() {
   assert.equal(labels['GPT-6'], '0.4 元/页|¥4.80')
   assert.equal(Object.fromEntries(home.upgradeChoices(30).map(c => [c.engine, c.price]))['DeepSeek-V4.1-Flash'], '0.2 元/页')
   assert.ok(home.onShareAppMessage().path.endsWith('?ref=MINE2345'))
-  assert.ok(home.onShareAppMessage().title.includes('30 积分'))
+  assert.doesNotMatch(home.onShareAppMessage().title, /积分|登录/)
+  assert.equal(resultShare.title, home.onShareAppMessage().title)
   home.setData({ pointsBalance: 0 })
 
   home.setData({ paymentSheet: true, pageCount: 10, engine: 'Bing' })

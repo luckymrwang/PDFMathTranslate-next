@@ -28,16 +28,18 @@ function harness(getStatus, wx = {}, subscribeScan) {
 
 async function run() {
   let consent = 'reject', subscriptions = 0, template = ''
-  const reminder = harness(async () => ({ state: 'running', progress: 50, reminder_template: template }), {
+  const reminder = harness(async () => ({ state: 'running', progress: 50, reminder_template: template, reminder_before_ads: !!template }), {
     requestSubscribeMessage: async () => ({ tpl: consent }), showToast() {},
   }, async () => { subscriptions++ }).page
   await reminder.fetchStatus()
   assert.equal(reminder.data.reminderTemplate, '')
+  assert.equal(reminder.data.reminderBeforeAds, false)
   reminder.onHide()
   template = 'tpl'
   reminder.onShow()
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(reminder.data.reminderTemplate, 'tpl')
+  assert.equal(reminder.data.reminderBeforeAds, true)
   await reminder.enableReminder()
   assert.equal(subscriptions, 0)
   consent = 'accept'

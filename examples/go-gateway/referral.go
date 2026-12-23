@@ -321,30 +321,10 @@ func (s *ReferralStore) login(owner, ref string, now time.Time) error {
 		}
 	}
 	if n == 1 && ref != "" {
-		var inviter string
-		err = tx.QueryRow("SELECT openid FROM referral_users WHERE code=? AND openid<>?", ref, owner).Scan(&inviter)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		_, err = tx.Exec(`INSERT INTO pending_invites(invitee,inviter)
+			SELECT ?,openid FROM referral_users WHERE code=? AND openid<>?`, owner, ref, owner)
+		if err != nil {
 			return err
-		}
-		if err == nil {
-			var today, total int
-			if err = tx.QueryRow("SELECT count(*) FROM points_ledger WHERE openid=? AND day=? AND kind='invite'", inviter, pointsDay(now)).Scan(&today); err != nil {
-				return err
-			}
-			if err = tx.QueryRow("SELECT count(*) FROM referral_rewards WHERE inviter=?", inviter).Scan(&total); err != nil {
-				return err
-			}
-			if today >= inviteDailyLimit || total >= inviteTotalLimit {
-				err = sql.ErrNoRows // over the limit: treated as if there was no invitation
-			}
-		}
-		if err == nil {
-			if _, err = tx.Exec("INSERT INTO referral_rewards(inviter,invitee) VALUES(?,?)", inviter, owner); err != nil {
-				return err
-			}
-			if _, err = earnPointsTx(tx, inviter, "invite:"+owner+":"+inviter, pointsDay(now), "invite", invitePointsReward); err != nil {
-				return err
-			}
 		}
 	}
 	if _, err = referralUserTx(tx, owner); err != nil {
@@ -352,6 +332,35 @@ func (s *ReferralStore) login(owner, ref string, now time.Time) error {
 	}
 	return tx.Commit()
 }
+// Consume the binding on the first delivery, even if the inviter is capped.
+// The delivery, binding removal and bonus all commit in the same transaction.
+func rewardFirstTranslationTx(tx *databaseTx, owner string, now time.Time) error {
+	var inviter string
+	err := tx.QueryRow("DELETE FROM pending_invites WHERE invitee=? RETURNING inviter", owner).Scan(&inviter)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	day := pointsDay(now)
+	var today, total int
+	if err := tx.QueryRow("SELECT count(*) FROM referral_rewards WHERE inviter=?", inviter).Scan(&total); err != nil {
+		return err
+	}
+	if err := tx.QueryRow("SELECT count(*) FROM points_ledger WHERE openid=? AND day=? AND kind='invite'", inviter, day).Scan(&today); err != nil {
+		return err
+	}
+	if today >= inviteDailyLimit || total >= inviteTotalLimit {
+		return nil
+	}
+	if _, err := tx.Exec("INSERT INTO referral_rewards(inviter,invitee) VALUES(?,?)", inviter, owner); err != nil {
+		return err
+	}
+	_, err = earnPointsTx(tx, inviter, "invite:"+owner+":"+inviter, day, "invite", invitePointsReward)
+	return err
+}
+
 func adViewsTx(tx *databaseTx, owner, day string) (int, error) {
 	var views int
 	err := tx.QueryRow("SELECT count(*) FROM points_ledger WHERE openid=? AND day=? AND kind='ad'", owner, day).Scan(&views)

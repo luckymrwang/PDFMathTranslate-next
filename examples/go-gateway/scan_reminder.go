@@ -19,6 +19,16 @@ const (
 	paidFastReminderDelay = 5
 )
 
+func (order PayOrder) hasPaidReminder() bool {
+	return !order.Trial && order.Total > 0
+}
+
+func (s *Server) addReminderStatus(out map[string]any, order PayOrder) {
+	out["reminder_template"] = s.scanTemplate(order, time.Now().Unix())
+	out["reminder_enabled"] = order.ScanReminder != ""
+	out["reminder_before_ads"] = order.hasPaidReminder()
+}
+
 func (s *Server) scanTemplate(order PayOrder, now int64) string {
 	start, delay := order.TranslationStartedAt, int64(45)
 	if order.Scanned || order.ScanWorker {
@@ -29,7 +39,7 @@ func (s *Server) scanTemplate(order PayOrder, now int64) string {
 	}
 	// Any paid order gets the quick reminder. Trial and zero-total orders keep
 	// the normal delay so the existing free-flow behavior is unchanged.
-	if !order.Trial && order.Total > 0 {
+	if order.hasPaidReminder() {
 		delay = paidFastReminderDelay
 	}
 	if order.State != "submitted" || order.CreditReturned || order.Delivery != "" || start <= 0 || now-start < delay {

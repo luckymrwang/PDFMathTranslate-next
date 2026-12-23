@@ -79,6 +79,11 @@ func openDatabase(dir string) (*sql.DB, error) {
   code TEXT NOT NULL UNIQUE CHECK(length(code)=8),
   credit INTEGER NOT NULL DEFAULT 0 CHECK(credit >= 0)
  );
+ CREATE TABLE IF NOT EXISTS pending_invites (
+  invitee TEXT PRIMARY KEY,
+  inviter TEXT NOT NULL REFERENCES referral_users(openid),
+  CHECK(invitee <> inviter)
+ );
  CREATE TABLE IF NOT EXISTS referral_rewards (
   invitee TEXT PRIMARY KEY,
   inviter TEXT NOT NULL REFERENCES referral_users(openid),

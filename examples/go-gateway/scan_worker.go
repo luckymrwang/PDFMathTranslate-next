@@ -149,20 +149,18 @@ func qaNote(o PayOrder) string {
 
 func (s *Server) writeScanStatus(w http.ResponseWriter, order PayOrder, taskID string) {
 	state, stage := "queued", "排队等待识别扫描件"
-	template := s.scanTemplate(order, time.Now().Unix())
+	progress := order.ScanProgress
 	if order.ScanHeld {
-		writeJSON(w, http.StatusOK, map[string]any{"id": taskID, "state": "running",
-			"stage": "质量复核中，完成后自动交付", "progress": 99.0, "reminder_template": template, "reminder_enabled": order.ScanReminder != ""})
-		return
-	}
-	if order.ScanLease > time.Now().Unix() {
+		state, stage, progress = "running", "质量复核中，完成后自动交付", 99
+	} else if order.ScanLease > time.Now().Unix() {
 		state, stage = "running", order.ScanStage
 		if stage == "" {
 			stage = "正在识别扫描件"
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": taskID, "state": state, "stage": stage,
-		"progress": order.ScanProgress, "reminder_template": template, "reminder_enabled": order.ScanReminder != ""})
+	out := map[string]any{"id": taskID, "state": state, "stage": stage, "progress": progress}
+	s.addReminderStatus(out, order)
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleScanWorker(w http.ResponseWriter, r *http.Request) {

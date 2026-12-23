@@ -309,6 +309,12 @@ func (s *OrderStore) saveLocked(order PayOrder) error {
 		return err
 	}
 	defer tx.Rollback()
+	if order.Delivery == "archived" && s.orders[order.ID].Delivery != "archived" &&
+		(order.State == "submitted" || order.State == "paid") && order.DeliveredAt > 0 {
+		if err := rewardFirstTranslationTx(tx, order.OpenID, time.Unix(order.DeliveredAt, 0)); err != nil {
+			return err
+		}
+	}
 	if err := settleOrderTx(tx, &order); err != nil {
 		return err
 	}
