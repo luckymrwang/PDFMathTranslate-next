@@ -5,6 +5,13 @@ import (
 	"os"
 )
 
+func gptReasoningEfforts() map[string]string {
+	return map[string]string{
+		"GPT-6":   getenv("OPENAI_GPT6_REASONING_EFFORT", "low"),
+		"GPT-5.6": getenv("OPENAI_GPT56_REASONING_EFFORT", "low"),
+	}
+}
+
 // Engine settings are resolved on the server: API keys must never be sent by
 // the mini-program or accepted from its multipart request.
 func availableEngines() map[string]map[string]string {
@@ -34,6 +41,10 @@ func availableEngines() map[string]map[string]string {
 		}
 		if base := os.Getenv("OPENAI_BASE_URL"); base != "" {
 			engines["GPT-5.6"]["openai_base_url"] = base
+		}
+		for name, effort := range gptReasoningEfforts() {
+			engines[name]["openai_send_reasoning_effort"] = "true"
+			engines[name]["openai_reasoning_effort"] = effort
 		}
 	}
 	if key := os.Getenv("DEEPSEEK_API_KEY"); key != "" {

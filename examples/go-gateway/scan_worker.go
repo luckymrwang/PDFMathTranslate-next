@@ -226,7 +226,8 @@ func (s *Server) claimScanOrder(w http.ResponseWriter, r *http.Request) {
 				"name": claimed.Name, "pages": claimed.PageCount(), "engine": claimed.Engine,
 				"lang_in": claimed.LangIn, "lang_out": claimed.LangOut, "output": outputOrDefault(claimed.Output),
 				"attempt": claimed.Attempts + 1, "lease_seconds": int(scanLeaseTTL.Seconds()),
-				"full_qa": scanFullQA(claimed)})
+				"reasoning_efforts": gptReasoningEfforts(),
+				"full_qa":           scanFullQA(claimed)})
 			return
 		}
 		select {

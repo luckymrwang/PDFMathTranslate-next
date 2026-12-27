@@ -183,3 +183,24 @@ func TestBingSubmitSkipsAutomaticTermExtraction(t *testing.T) {
 		t.Fatalf("submit failed: status=%d body=%s", w.Code, w.Body.String())
 	}
 }
+
+func TestGPTReasoningEfforts(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "test")
+	t.Setenv("OPENAI_GPT56_REASONING_EFFORT", "")
+	t.Setenv("OPENAI_GPT6_REASONING_EFFORT", "")
+	check := func(gpt56, gpt6 string) {
+		t.Helper()
+		engines := availableEngines()
+		for name, want := range map[string]string{"GPT-5.6": gpt56, "GPT-6": gpt6} {
+			settings := engines[name]
+			if settings["openai_send_reasoning_effort"] != "true" || settings["openai_reasoning_effort"] != want {
+				t.Errorf("%s expected effort %s", name, want)
+			}
+		}
+	}
+	check("low", "low")
+	t.Setenv("OPENAI_GPT6_REASONING_EFFORT", "medium")
+	check("low", "medium")
+	t.Setenv("OPENAI_GPT56_REASONING_EFFORT", "high")
+	check("high", "medium")
+}

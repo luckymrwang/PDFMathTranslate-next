@@ -101,6 +101,7 @@ class Job:
     # Quality review and the glossary only judge or list, so a cheaper model does;
     # translations and redos stay on `model`, the one the customer paid for. Empty: `model`.
     review_model: str = ""
+    reasoning_efforts: dict[str, str] = field(default_factory=dict)
     workers: int = 8
     render_procs: int = 3
     ocrmypdf: str = "ocrmypdf"
@@ -133,7 +134,7 @@ def _shared_path(job: Job, kind: str, *parts) -> Path | None:
     if job.shared_cache is None:
         return None
     digest = hashlib.sha256(json.dumps(
-        [kind, job.model, job.lang_in, job.lang_out, *parts], ensure_ascii=False, sort_keys=True,
+        [kind, job.model, job.reasoning_efforts, job.lang_in, job.lang_out, *parts], ensure_ascii=False, sort_keys=True,
         default=str).encode()).hexdigest()
     return job.shared_cache / kind / f"{digest}.json"
 
@@ -938,15 +939,19 @@ def _chat(job: Job, client, system: str, payload, images: list[str], what: str, 
             content = [{"type": "text", "text": text}]
             content += [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img}"}} for img in images]
             extra = {} if job.temperature is None else {"temperature": job.temperature}
+            family = re.match(r"^gpt-(5\.6|6)(?:-|$)", models[0], re.I)
+            if family:
+                extra["reasoning_effort"] = job.reasoning_efforts.get("GPT-" + family[1], "low")
             try:
                 resp = client.chat.completions.create(model=models[0], messages=[
                     {"role": "system", "content": system}, {"role": "user", "content": content}], **extra)
             except Exception as exc:
-                if not extra or "temperature" not in str(exc).lower():
+                if "temperature" not in extra or "temperature" not in str(exc).lower():
                     raise
+                del extra["temperature"]
                 job.temperature = None  # this model/endpoint only takes its default
                 resp = client.chat.completions.create(model=models[0], messages=[
-                    {"role": "system", "content": system}, {"role": "user", "content": content}])
+                    {"role": "system", "content": system}, {"role": "user", "content": content}], **extra)
             raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", (resp.choices[0].message.content or "").strip())
             result = _first_json_object(raw)
             if not isinstance(result, dict) or key not in result:

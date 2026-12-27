@@ -314,6 +314,7 @@ def handle(gateway: Gateway, client, job_info: dict, root: Path) -> int:
         job = scan_pipeline.Job(
             source=source, workdir=workdir, lang_in=job_info.get("lang_in", "en"),
             lang_out=job_info.get("lang_out", "zh"), output=job_info.get("output", "dual"),
+            reasoning_efforts=job_info.get("reasoning_efforts", {}),
             model=vision_model(job_info.get("engine", "")), review_model=review_model(),
             workers=int(setting("TRANSLATE_WORKERS", "8")), ocrmypdf=str(Path(setting("OCRMYPDF")).expanduser()),
             glossary=scan_pipeline.load_glossary(os.environ.get("GLOSSARY_FILE")),

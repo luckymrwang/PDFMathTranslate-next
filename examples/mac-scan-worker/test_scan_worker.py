@@ -418,7 +418,7 @@ class ScanWorkerTest(unittest.TestCase):
         second = scan_pipeline.translate_page(self._job("o2", shared), client, pdf, pdf, 0)
         self.assertEqual(first, second)
         self.assertEqual(len(calls), 1, "the second order must reuse the first translation")
-        self.assertEqual(calls[0]["kwargs"], {"temperature": 0})
+        self.assertEqual(calls[0]["kwargs"], {"temperature": 0, "reasoning_effort": "low"})
         # A redo after a failed quality check asks the model again and replaces the entry.
         client, calls = self._model([{"groups": [{"ids": [0, 1], "tr": "您好"}], "keep": []}])
         redo = scan_pipeline.translate_page(self._job("o3", shared), client, pdf, pdf, 0, feedback=["译文生硬"])
@@ -640,10 +640,12 @@ class ScanWorkerTest(unittest.TestCase):
     def test_endpoint_refusing_temperature_still_works(self):
         pdf = self._page_pdf(self.root / "temp.pdf", ["Hello world again"])
         job = self._job("o1")
+        job.reasoning_efforts = {"GPT-5.6": "medium", "GPT-6": "low"}
         client, calls = self._model([{"groups": [{"ids": [0], "tr": "你好"}], "keep": []}], refuse_temperature=True)
         scan_pipeline.translate_page(job, client, pdf, pdf, 0)
         self.assertIsNone(job.temperature)
-        self.assertEqual([c["kwargs"] for c in calls], [{"temperature": 0}, {}])
+        self.assertEqual([c["kwargs"] for c in calls], [{"temperature": 0, "reasoning_effort": "medium"},
+                                                       {"reasoning_effort": "medium"}])
 
     def test_unused_shared_entries_are_pruned(self):
         shared = self.root / scan_worker.SHARED_DIR
